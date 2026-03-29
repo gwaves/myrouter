@@ -1,0 +1,18 @@
+router:
+  complexity_threshold: 5
+  return_routing_reason: true
+  bypass_fast_model: true
+  default_model: "big"
+
+models:
+  small:
+    name: "starflow/kimi-k2.5"
+    api_base: "http://192.168.88.174:8080/v1"
+    api_key: "sk-bf-6c2366b7-753f-4d66-913f-553490524c7e"
+    timeout_ms: 60000
+  
+  big:
+    name: "kimi-code/kimi-code"
+    api_base: "http://192.168.88.174:8080/v1"
+    api_key: "sk-bf-6c2366b7-753f-4d66-913f-553490524c7e"
+    timeout_ms: 120000
