@@ -18,13 +18,23 @@ import (
 	"myrouter/pkg/models"      // 请求模型定义
 )
 
+// ========== 模型名称常量 ==========
+
+// 模型标识常量
+// 用于统一标识 Fast（分析）、Small（轻量）、Big（强力）三种模型
+const (
+	ModelFast  = "fast"  // 快速模型，用于复杂度分析
+	ModelSmall = "small" // 小型模型，成本和速度的平衡
+	ModelBig   = "big"   // 大型模型，最强能力
+)
+
 // ========== 核心数据结构 ==========
 
 // Decision 路由决策结果
 // 包含路由器对请求的最终决策信息
 type Decision struct {
 	// SelectedModel 选中的模型标识
-	// 可选值: "fast", "small", "big"
+	// 可选值: ModelFast, ModelSmall, ModelBig
 	SelectedModel string `json:"selected_model"`
 
 	// TargetConfig 目标模型的详细配置
@@ -152,17 +162,17 @@ func (r *Router) MakeDecision(ctx Context) (*Decision, error) {
 		// 确定默认模型（配置中指定或使用保守默认值）
 		defaultModel := r.config.Router.DefaultModel
 		if defaultModel == "" {
-			defaultModel = "big" // 保守策略：未指定时使用 Big 模型
+			defaultModel = ModelBig // 保守策略：未指定时使用 Big 模型
 		}
 
 		// 获取默认模型配置
 		modelCfg := r.config.GetModelConfig(defaultModel)
 		if modelCfg == nil || modelCfg.APIBase == "" {
 			// 如果默认模型未配置，尝试另一个模型作为后备
-			if defaultModel == "big" {
-				defaultModel = "small"
+			if defaultModel == ModelBig {
+				defaultModel = ModelSmall
 			} else {
-				defaultModel = "big"
+				defaultModel = ModelBig
 			}
 			modelCfg = r.config.GetModelConfig(defaultModel)
 			if modelCfg == nil || modelCfg.APIBase == "" {
@@ -185,10 +195,10 @@ func (r *Router) MakeDecision(ctx Context) (*Decision, error) {
 	// Phase 2: 将在此处调用 Fast 模型进行复杂度分析
 
 	// 首先尝试 Small 模型
-	modelCfg := r.config.GetModelConfig("small")
+	modelCfg := r.config.GetModelConfig(ModelSmall)
 	if modelCfg == nil || modelCfg.APIBase == "" {
 		// Small 未配置，回退到 Big 模型
-		modelCfg = r.config.GetModelConfig("big")
+		modelCfg = r.config.GetModelConfig(ModelBig)
 		if modelCfg == nil || modelCfg.APIBase == "" {
 			// 没有任何模型可用
 			return nil, fmt.Errorf("no model configured")
@@ -196,7 +206,7 @@ func (r *Router) MakeDecision(ctx Context) (*Decision, error) {
 
 		// 回退到 Big 模型
 		return &Decision{
-			SelectedModel:   "big",
+			SelectedModel:   ModelBig,
 			TargetConfig:    modelCfg,
 			ComplexityScore: 0,
 			Reason:          "Small model not configured, fallback to Big",
@@ -206,7 +216,7 @@ func (r *Router) MakeDecision(ctx Context) (*Decision, error) {
 
 	// 默认路由到 Small 模型
 	return &Decision{
-		SelectedModel:   "small",
+		SelectedModel:   ModelSmall,
 		TargetConfig:    modelCfg,
 		ComplexityScore: 0,
 		Reason:          "Phase 1 default routing to small model",
@@ -231,7 +241,7 @@ func (r *Router) MakeDecision(ctx Context) (*Decision, error) {
 func ParseForceModel(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
 	switch s {
-	case "fast", "small", "big", "default":
+	case ModelFast, ModelSmall, ModelBig, "default":
 		return s
 	default:
 		return "" // 无效值

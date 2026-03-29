@@ -17,7 +17,6 @@ import (
 	"fmt"       // 格式化错误信息
 	"os"        // 读取环境变量和文件
 	"regexp"    // 正则表达式匹配环境变量
-	"strconv"   // 字符串转数字
 	"strings"   // 字符串操作
 
 	"gopkg.in/yaml.v3" // YAML 解析库
@@ -120,6 +119,7 @@ type ModelConfig struct {
 type ModelParameters struct {
 	// Temperature 温度参数 (0-2)
 	// 控制输出的随机性，越低越确定
+	// 使用 -1 作为未设置的标记（因为 0 是有效值）
 	Temperature float64 `yaml:"temperature" json:"temperature"`
 
 	// MaxTokens 最大生成 token 数
@@ -273,10 +273,10 @@ func (c *Config) SetDefaults() {
 	}
 
 	// 模型参数默认值
-	if c.Models.Small.Parameters.Temperature == 0 {
+	if c.Models.Small.Parameters.Temperature == -1 {
 		c.Models.Small.Parameters.Temperature = 0.7
 	}
-	if c.Models.Big.Parameters.Temperature == 0 {
+	if c.Models.Big.Parameters.Temperature == -1 {
 		c.Models.Big.Parameters.Temperature = 0.7
 	}
 }
@@ -345,41 +345,4 @@ func (m *ModelConfig) GetTimeoutDuration() int {
 		return 30000 // 默认 30 秒
 	}
 	return m.TimeoutMS
-}
-
-// ========== 通用解析工具函数 ==========
-
-// ParseBool 解析布尔值字符串
-//
-// 支持的值:
-//   - "true", "1", "yes", "on"  -> true
-//   - 其他值                       -> false
-//
-// 参数:
-//   - s: 要解析的字符串
-//
-// 返回:
-//   - 解析后的布尔值
-func ParseBool(s string) bool {
-	s = strings.ToLower(strings.TrimSpace(s))
-	return s == "true" || s == "1" || s == "yes" || s == "on"
-}
-
-// ParseInt 解析整数（带默认值）
-//
-// 参数:
-//   - s: 要解析的字符串
-//   - defaultVal: 解析失败时的默认值
-//
-// 返回:
-//   - 解析后的整数，或默认值
-func ParseInt(s string, defaultVal int) int {
-	if s == "" {
-		return defaultVal
-	}
-	val, err := strconv.Atoi(s)
-	if err != nil {
-		return defaultVal
-	}
-	return val
 }

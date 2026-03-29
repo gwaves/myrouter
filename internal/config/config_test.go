@@ -206,9 +206,19 @@ func TestConfig_SetDefaults(t *testing.T) {
 			DefaultModel:        "",
 		},
 		Models: ModelsConfig{
-			Small: ModelConfig{TimeoutMS: 0},
-			Big:   ModelConfig{TimeoutMS: 0},
-			Fast:  ModelConfig{TimeoutMS: 0},
+			Small: ModelConfig{
+				TimeoutMS: 0,
+				Parameters: ModelParameters{
+					Temperature: -1, // 未设置
+				},
+			},
+			Big: ModelConfig{
+				TimeoutMS: 0,
+				Parameters: ModelParameters{
+					Temperature: -1, // 未设置
+				},
+			},
+			Fast: ModelConfig{TimeoutMS: 0},
 		},
 	}
 
@@ -320,60 +330,6 @@ func TestConfig_String(t *testing.T) {
 
 	// 验证不包含 API Key
 	assert.NotContains(t, str, "secret-key")
-}
-
-// TestParseBool 测试布尔值解析
-func TestParseBool(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected bool
-	}{
-		{"true", true},
-		{"TRUE", true},
-		{"True", true},
-		{"1", true},
-		{"yes", true},
-		{"YES", true},
-		{"on", true},
-		{"ON", true},
-		{"false", false},
-		{"FALSE", false},
-		{"0", false},
-		{"no", false},
-		{"off", false},
-		{"", false},
-		{"invalid", false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			result := ParseBool(tt.input)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
-}
-
-// TestParseInt 测试整数解析
-func TestParseInt(t *testing.T) {
-	tests := []struct {
-		name         string
-		input        string
-		defaultVal   int
-		expected     int
-	}{
-		{"valid number", "123", 0, 123},
-		{"empty string", "", 42, 42},
-		{"invalid", "abc", 42, 42},
-		{"negative", "-10", 0, -10},
-		{"zero", "0", 100, 0},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := ParseInt(tt.input, tt.defaultVal)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
 }
 
 // TestModelConfig_GetTimeoutDuration 测试获取超时时间

@@ -13,6 +13,7 @@ package server
 import (
 	"context"       // 上下文
 	"encoding/json" // JSON 处理
+	"errors"        // 错误处理
 	"fmt"           // 格式化
 	"io"            // IO 操作
 	"log"           // 日志
@@ -116,7 +117,13 @@ func (s *Server) handleHealth(ctx *fasthttp.RequestCtx) {
 	ctx.SetStatusCode(fasthttp.StatusOK)
 
 	// 序列化并返回
-	data, _ := json.Marshal(resp)
+	data, err := json.Marshal(resp)
+	if err != nil {
+		log.Printf("Failed to marshal health response: %v", err)
+		ctx.SetStatusCode(fasthttp.StatusInternalServerError)
+		ctx.WriteString(`{"error":"internal server error"}`)
+		return
+	}
 	ctx.Write(data)
 }
 
@@ -229,7 +236,7 @@ func (s *Server) handleStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Respo
 	if err := streamer.Stream(); err != nil {
 		log.Printf("Stream error: %v", err)
 		// 只有在不是客户端断开连接的情况下才发送错误事件
-		if err != context.Canceled && !strings.Contains(err.Error(), "context canceled") {
+		if !errors.Is(err, context.Canceled) && !strings.Contains(err.Error(), "context canceled") {
 			fmt.Fprintf(ctx, "event: error\ndata: {\"message\": \"%s\"}\n\n", err.Error())
 		}
 	}
@@ -254,9 +261,11 @@ func (s *Server) handleNonStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Re
 	// ========== 转换响应（替换 model 字段）==========
 	transformed := s.transformResponse(body, decision, returnRouting)
 
-	// ========== 复制响应头 ==========
-	for key, values := range resp.Header {
-		for _, value := range values {
+	// ========== 复制响应头（仅白名单）==========
+	// 只复制特定的安全头部，避免转发敏感或不必要的头部
+	whitelist := []string{"Content-Type", "X-Request-ID"}
+	for _, key := range whitelist {
+		if value := resp.Header.Get(key); value != "" {
 			ctx.Response.Header.Set(key, value)
 		}
 	}
@@ -354,6 +363,11 @@ func (s *Server) sendError(ctx *fasthttp.RequestCtx, statusCode int, errType, me
 	ctx.SetContentType("application/json; charset=utf-8")
 	ctx.SetStatusCode(statusCode)
 
-	data, _ := json.Marshal(errResp)
+	data, err := json.Marshal(errResp)
+	if err != nil {
+		log.Printf("Failed to marshal error response: %v", err)
+		ctx.WriteString(`{"error":{"message":"internal server error","type":"internal_error"}}`)
+		return
+	}
 	ctx.Write(data)
 }

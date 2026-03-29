@@ -223,35 +223,3 @@ func (s *SSEStreamer) transformSSELine(line string) (string, error) {
 
 	return "data: " + string(transformed), nil
 }
-
-// TransformNonStreamResponse 转换非流式响应
-//
-// 处理逻辑:
-// 1. 解析 JSON 响应
-// 2. 确保 message 的 role 字段有值
-// 3. 返回处理后的 JSON
-//
-// 参数:
-//   - data: 原始响应字节
-//
-// 返回:
-//   - 转换后的响应字节
-//   - 错误（如果处理失败）
-func TransformNonStreamResponse(data []byte) ([]byte, error) {
-	var resp models.ChatCompletionResponse
-	if err := json.Unmarshal(data, &resp); err != nil {
-		// 解析失败，原样返回
-		return data, nil
-	}
-
-	// 为每个 choice 的 message 设置默认 role
-	for i := range resp.Choices {
-		if resp.Choices[i].Message.Role == "" {
-			resp.Choices[i].Message.Role = "assistant"
-		}
-		// reasoning_content 的处理通过 ChatMessage 的序列化逻辑完成
-		_ = i
-	}
-
-	return json.Marshal(resp)
-}
