@@ -4,6 +4,14 @@ router:
   bypass_fast_model: true
   default_model: "big"
 
+# 日志配置
+logging:
+  level: "info"
+  log_dir: "logs"
+  content_log:
+    enabled: true
+    filename: "content.jsonl"
+
 models:
   small:
     name: "starflow/kimi-k2.5"
