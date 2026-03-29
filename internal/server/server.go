@@ -2,7 +2,6 @@
 package server
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -78,6 +77,13 @@ func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	// 验证必需字段
+	if len(req.Messages) == 0 {
+		s.sendError(ctx, fasthttp.StatusBadRequest, "invalid_request_error", 
+			"messages is required and cannot be empty", "messages")
+		return
+	}
+
 	// 构建路由上下文
 	routerCtx := router.Context{
 		RequestID:       string(ctx.ID()),
@@ -119,7 +125,7 @@ func (s *Server) handleStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Respo
 	decision *router.Decision, returnRouting bool) {
 	
 	// 设置 SSE 响应头
-	ctx.SetContentType("text/event-stream")
+	ctx.SetContentType("text/event-stream; charset=utf-8")
 	ctx.Response.Header.Set("Cache-Control", "no-cache")
 	ctx.Response.Header.Set("Connection", "keep-alive")
 	ctx.SetStatusCode(fasthttp.StatusOK)
@@ -133,16 +139,15 @@ func (s *Server) handleStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Respo
 			Bypassed:        decision.Bypassed,
 		}
 		infoData, _ := json.Marshal(routingInfo)
-		fmt.Fprintf(ctx, "data: {\"routing_info\":%s}\n\n", infoData)
-		ctx.Response.SetBodyStreamWriter(func(w *bufio.Writer) {
-			w.Flush()
-		})
+		fmt.Fprintf(ctx, "event: routing_info\ndata: %s\n\n", infoData)
 	}
 
 	// 使用 SSE 流处理器
 	streamer := proxy.NewSSEStreamer(resp.Body, ctx.Response.BodyWriter())
 	if err := streamer.Stream(); err != nil {
 		log.Printf("Stream error: %v", err)
+		// 向客户端发送 SSE 错误事件
+		fmt.Fprintf(ctx, "event: error\ndata: {\"message\": \"%s\"}\n\n", err.Error())
 	}
 }
 
@@ -203,21 +208,44 @@ func injectRoutingInfo(data []byte, decision *router.Decision) []byte {
 
 // handleModels 模型列表
 func (s *Server) handleModels(ctx *fasthttp.RequestCtx) {
-	// Phase 1 返回固定列表
-	models := map[string]interface{}{
-		"object": "list",
-		"data": []map[string]string{
-			{"id": "fast", "object": "model"},
-			{"id": "small", "object": "model"},
-			{"id": "big", "object": "model"},
-		},
+	// 返回实际配置的模型列表
+	data := []map[string]interface{}{}
+	
+	if s.config.Models.Fast.APIBase != "" {
+		data = append(data, map[string]interface{}{
+			"id":        "fast",
+			"object":    "model",
+			"created":   1704067200,
+			"owned_by":  "myrouter",
+		})
+	}
+	if s.config.Models.Small.APIBase != "" {
+		data = append(data, map[string]interface{}{
+			"id":        "small",
+			"object":    "model",
+			"created":   1704067200,
+			"owned_by":  "myrouter",
+		})
+	}
+	if s.config.Models.Big.APIBase != "" {
+		data = append(data, map[string]interface{}{
+			"id":        "big",
+			"object":    "model",
+			"created":   1704067200,
+			"owned_by":  "myrouter",
+		})
 	}
 
-	ctx.SetContentType("application/json")
+	models := map[string]interface{}{
+		"object": "list",
+		"data":   data,
+	}
+
+	ctx.SetContentType("application/json; charset=utf-8")
 	ctx.SetStatusCode(fasthttp.StatusOK)
 	
-	data, _ := json.Marshal(models)
-	ctx.Write(data)
+	respData, _ := json.Marshal(models)
+	ctx.Write(respData)
 }
 
 // handleNotFound 404
@@ -236,7 +264,7 @@ func (s *Server) sendError(ctx *fasthttp.RequestCtx, statusCode int, errType, me
 		},
 	}
 
-	ctx.SetContentType("application/json")
+	ctx.SetContentType("application/json; charset=utf-8")
 	ctx.SetStatusCode(statusCode)
 	
 	data, _ := json.Marshal(errResp)

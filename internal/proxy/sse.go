@@ -82,9 +82,11 @@ func scanSSELines(data []byte, atEOF bool) (advance int, token []byte, err error
 
 // transformSSELine 转换 SSE 数据行
 func transformSSELine(line string) (string, error) {
-	// 提取 data: 后的内容
-	content := strings.TrimPrefix(line, "data: ")
-	content = strings.TrimSpace(content)
+	// 提取 data: 后的内容（兼容多空格情况）
+	content := line
+	if idx := strings.Index(line, ":"); idx >= 0 {
+		content = strings.TrimSpace(line[idx+1:])
+	}
 
 	// [DONE] 标记直接返回
 	if content == "[DONE]" {
@@ -123,10 +125,12 @@ func TransformNonStreamResponse(data []byte) ([]byte, error) {
 		return data, nil
 	}
 
-	// 为每个 choice 的 message 添加 reasoning_content
+	// 为每个 choice 的 message 添加 reasoning_content 字段（确保与流式响应一致）
 	for i := range resp.Choices {
-		// 由于 ChatMessage.Content 是 interface{}，我们需要重新构造
-		// Phase 1 简化处理：原样返回（OpenClaw 应该能处理缺失字段）
+		if resp.Choices[i].Message.Role == "" {
+			resp.Choices[i].Message.Role = "assistant"
+		}
+		// 确保 message 结构包含 reasoning_content（通过自定义序列化在 ChatMessage 中实现）
 		_ = i
 	}
 

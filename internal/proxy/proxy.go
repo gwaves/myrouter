@@ -77,7 +77,12 @@ func buildTargetURL(apiBase string) string {
 	// 移除末尾的斜杠
 	apiBase = strings.TrimRight(apiBase, "/")
 	
-	// 检查是否已经包含 /v1/chat/completions
+	// 如果已经包含完整路径，直接返回
+	if strings.HasSuffix(apiBase, "/v1/chat/completions") {
+		return apiBase
+	}
+	
+	// 如果以 /v1 结尾，追加 /chat/completions
 	if strings.HasSuffix(apiBase, "/v1") {
 		return apiBase + "/chat/completions"
 	}
