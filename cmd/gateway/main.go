@@ -18,7 +18,7 @@ package main
 import (
 	"flag"      // 命令行参数解析
 	"fmt"       // 格式化输出
-	"log"       // 日志输出
+	"log"       // 标准日志输出（仅用于启动前）
 	"os"        // 操作系统功能
 	"os/signal" // 信号处理
 	"syscall"   // 系统调用常量
@@ -26,6 +26,7 @@ import (
 	"github.com/valyala/fasthttp" // 高性能 HTTP 服务器库
 
 	"myrouter/internal/config" // 配置管理模块
+	"myrouter/internal/logger" // 日志模块
 	"myrouter/internal/server" // HTTP 服务器模块
 )
 
@@ -75,11 +76,17 @@ func main() {
 		log.Fatalf("Failed to load config: %v", err)
 	}
 
+	// ========== 阶段 1.5: 初始化日志模块 ==========
+	if err := logger.Init(&cfg.Logging); err != nil {
+		log.Fatalf("Failed to initialize logger: %v", err)
+	}
+	defer logger.Close()
+
 	// 输出配置摘要信息（注意：API Key 会被脱敏）
-	log.Printf("Config loaded successfully")
-	log.Printf("Router: bypass=%v, default=%s, threshold=%d",
+	logger.Info("Config loaded successfully from %s", *configPath)
+	logger.Info("Router: bypass=%v, default=%s, threshold=%d",
 		cfg.Router.BypassFastModel, cfg.Router.DefaultModel, cfg.Router.ComplexityThreshold)
-	log.Printf("Models: Fast=%s, Small=%s, Big=%s",
+	logger.Info("Models: Fast=%s, Small=%s, Big=%s",
 		cfg.Models.Fast.Name, cfg.Models.Small.Name, cfg.Models.Big.Name)
 
 	// ========== 阶段 2: 创建服务器 ==========
@@ -125,11 +132,11 @@ func main() {
 	addr := fmt.Sprintf("%s:%d", *host, *port)
 
 	// 输出启动信息
-	log.Printf("Starting Model Router Gateway on %s", addr)
-	log.Printf("Endpoints:")
-	log.Printf("  - POST /v1/chat/completions") // OpenAI 兼容的聊天补全接口
-	log.Printf("  - GET  /v1/models")           // 获取可用模型列表
-	log.Printf("  - GET  /health")              // 健康检查接口
+	logger.Info("Starting Model Router Gateway on %s", addr)
+	logger.Info("Endpoints:")
+	logger.Info("  - POST /v1/chat/completions") // OpenAI 兼容的聊天补全接口
+	logger.Info("  - GET  /v1/models")           // 获取可用模型列表
+	logger.Info("  - GET  /health")              // 健康检查接口
 
 	// 在后台 goroutine 中启动服务器
 	// 这样主 goroutine 可以继续执行，监听关闭信号
@@ -137,7 +144,8 @@ func main() {
 		// ListenAndServe 会阻塞，直到服务器关闭或出错
 		if err := fastServer.ListenAndServe(addr); err != nil {
 			// 服务器错误是致命的（如端口被占用）
-			log.Fatalf("Server error: %v", err)
+			logger.Error("Server error: %v", err)
+			os.Exit(1)
 		}
 	}()
 
@@ -145,7 +153,7 @@ func main() {
 	// 阻塞等待信号通道
 	// 接收到信号后，开始关闭流程
 	<-sigChan
-	log.Println("Shutting down server...")
+	logger.Info("Shutting down server...")
 
 	// ========== 阶段 7: 优雅关闭 ==========
 	// Shutdown 会:
@@ -153,8 +161,8 @@ func main() {
 	// 2. 等待现有连接处理完成（或超时）
 	// 3. 关闭所有资源
 	if err := fastServer.Shutdown(); err != nil {
-		log.Printf("Shutdown error: %v", err)
+		logger.Error("Shutdown error: %v", err)
 	}
 
-	log.Println("Server stopped")
+	logger.Info("Server stopped")
 }

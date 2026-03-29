@@ -8,6 +8,8 @@ OpenClaw 智能模型路由网关 - Phase 1 实现
 - ✅ **SSE 流式透传**: 零拷贝流式响应，支持 `reasoning_content` 字段适配
 - ✅ **FastHTTP 高性能**: 基于 valyala/fasthttp，性能极致
 - ✅ **OpenAI API 兼容**: 完全兼容 `/v1/chat/completions`
+- ✅ **分级日志**: 支持 debug/info/warn/error 级别日志
+- ✅ **内容日志**: JSONL 格式记录请求/响应内容
 
 ## 快速开始
 
@@ -29,6 +31,13 @@ models:
     name: "deepseek-v3"
     api_base: "http://localhost:8002/v1"
     api_key: "your-api-key"
+
+logging:
+  level: "info"          # 日志级别: debug, info, warn, error
+  log_dir: "logs"        # 日志目录
+  content_log:
+    enabled: true        # 启用内容日志
+    filename: "content.log"
 ```
 
 支持环境变量替换：`${API_KEY}` 或 `${API_KEY:default_value}`
@@ -80,6 +89,54 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 |--------|------|
 | `X-Force-Model` | 强制指定模型：`fast`/`small`/`big`/`default` |
 | `X-Return-Routing` | 是否返回路由信息：`true`/`false` |
+
+## 日志系统
+
+### 分级日志
+
+网关支持四种日志级别，在配置文件中设置 `logging.level`：
+
+- `debug`: 调试信息，最详细
+- `info`: 一般信息（默认）
+- `warn`: 警告信息
+- `error`: 错误信息
+
+日志文件：
+- `logs/gateway.log`: 一般日志（包含 debug/info/warn）
+- `logs/gateway.error.log`: 错误日志
+
+### 内容日志
+
+内容日志以 **JSONL** 格式记录所有请求和响应内容，便于分析和审计。
+
+配置：
+```yaml
+logging:
+  content_log:
+    enabled: true
+    filename: "content.log"
+```
+
+日志路径：`logs/content.log`
+
+内容日志格式（每行一个 JSON 对象）：
+```json
+{
+  "timestamp": "2024-01-15T10:30:00.123456789Z",
+  "request_id": "12345",
+  "direction": "client_to_gateway",
+  "method": "POST",
+  "path": "/v1/chat/completions",
+  "model": "my-model",
+  "body": { ... }
+}
+```
+
+方向说明：
+- `client_to_gateway`: 客户端到网关的请求
+- `gateway_to_model`: 网关到模型的请求
+- `model_to_gateway`: 模型到网关的响应
+- `gateway_to_client`: 网关到客户端的响应
 
 ## 项目结构
 

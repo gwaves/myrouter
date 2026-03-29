@@ -35,6 +35,8 @@ type Config struct {
 	Router RouterConfig `yaml:"router" json:"router"`
 	// Models 三档模型配置（Fast/Small/Big）
 	Models ModelsConfig `yaml:"models" json:"models"`
+	// Logging 日志配置
+	Logging LoggingConfig `yaml:"logging" json:"logging"`
 }
 
 // RouterConfig 路由配置
@@ -129,6 +131,32 @@ type ModelParameters struct {
 	// TopP 核采样参数 (0-1)
 	// 控制输出的多样性
 	TopP float64 `yaml:"top_p,omitempty" json:"top_p,omitempty"`
+}
+
+// LoggingConfig 日志配置
+type LoggingConfig struct {
+	// Level 日志级别
+	// 可选值: "debug", "info", "warn", "error"
+	// 默认: "info"
+	Level string `yaml:"level" json:"level"`
+
+	// LogDir 日志文件存放目录
+	// 默认: "logs"
+	LogDir string `yaml:"log_dir" json:"log_dir"`
+
+	// ContentLog 内容日志配置
+	ContentLog ContentLogConfig `yaml:"content_log" json:"content_log"`
+}
+
+// ContentLogConfig 内容日志配置
+type ContentLogConfig struct {
+	// Enabled 是否启用内容日志
+	// 默认: false
+	Enabled bool `yaml:"enabled" json:"enabled"`
+
+	// Filename 内容日志文件名
+	// 默认: "content.log"
+	Filename string `yaml:"filename" json:"filename"`
 }
 
 // ========== 配置加载函数 ==========
@@ -251,6 +279,9 @@ func (c *Config) Validate() error {
 //   - Big Timeout: 120秒
 //   - Fast Timeout: 5秒
 //   - Temperature: 0.7
+//   - LogLevel: "info"
+//   - LogDir: "logs"
+//   - ContentLogFilename: "content.log"
 func (c *Config) SetDefaults() {
 	// 路由配置默认值
 	if c.Router.ComplexityThreshold == 0 {
@@ -278,6 +309,17 @@ func (c *Config) SetDefaults() {
 	}
 	if c.Models.Big.Parameters.Temperature == -1 {
 		c.Models.Big.Parameters.Temperature = 0.7
+	}
+
+	// 日志配置默认值
+	if c.Logging.Level == "" {
+		c.Logging.Level = "info"
+	}
+	if c.Logging.LogDir == "" {
+		c.Logging.LogDir = "logs"
+	}
+	if c.Logging.ContentLog.Filename == "" {
+		c.Logging.ContentLog.Filename = "content.log"
 	}
 }
 

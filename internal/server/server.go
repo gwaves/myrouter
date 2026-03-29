@@ -16,7 +16,6 @@ import (
 	"errors"        // 错误处理
 	"fmt"           // 格式化
 	"io"            // IO 操作
-	"log"           // 日志
 	"net/http"      // HTTP 相关常量
 	"strings"       // 字符串处理
 	"time"          // 时间
@@ -24,6 +23,7 @@ import (
 	"github.com/valyala/fasthttp" // 高性能 HTTP 框架
 
 	"myrouter/internal/config" // 配置
+	"myrouter/internal/logger" // 日志模块
 	"myrouter/internal/proxy"  // 代理客户端
 	"myrouter/internal/router" // 路由器
 	"myrouter/pkg/models"      // 数据模型
@@ -119,7 +119,7 @@ func (s *Server) handleHealth(ctx *fasthttp.RequestCtx) {
 	// 序列化并返回
 	data, err := json.Marshal(resp)
 	if err != nil {
-		log.Printf("Failed to marshal health response: %v", err)
+		logger.Error("Failed to marshal health response: %v", err)
 		ctx.SetStatusCode(fasthttp.StatusInternalServerError)
 		ctx.WriteString(`{"error":"internal server error"}`)
 		return
@@ -137,6 +137,9 @@ func (s *Server) handleHealth(ctx *fasthttp.RequestCtx) {
 // 5. 代理请求到目标模型
 // 6. 处理响应（流式或非流式）
 func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
+	startTime := time.Now()
+	requestID := fmt.Sprintf("%d", ctx.ID())
+
 	// ========== 步骤 1: 解析请求 ==========
 	var req models.ChatCompletionRequest
 	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
@@ -144,6 +147,9 @@ func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
 			"Failed to parse request body: "+err.Error(), "")
 		return
 	}
+
+	// 记录客户端到网关的请求日志
+	logger.LogRequest(requestID, "client_to_gateway", "POST", "/v1/chat/completions", req.Model, req)
 
 	// ========== 步骤 2: 验证请求 ==========
 	// messages 是必需字段，不能为空
@@ -183,12 +189,16 @@ func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
 	}
 
 	// 记录路由决策日志
-	log.Printf("[Request %s] Selected model: %s, reason: %s",
+	logger.Info("[Request %s] Selected model: %s, reason: %s",
 		routerCtx.RequestID, decision.SelectedModel, decision.Reason)
+
+	// 记录网关到模型的请求日志
+	logger.LogRequest(requestID, "gateway_to_model", "POST", decision.TargetConfig.APIBase, decision.TargetConfig.Name, req)
 
 	// ========== 步骤 5: 代理请求 ==========
 	resp, err := s.proxyClient.ProxyRequest(&req, decision.TargetConfig, req.Stream)
 	if err != nil {
+		logger.Error("[Request %s] Failed to proxy request: %v", requestID, err)
 		s.sendError(ctx, fasthttp.StatusServiceUnavailable, "model_not_available",
 			"Failed to connect to model: "+err.Error(), "")
 		return
@@ -196,11 +206,16 @@ func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
 	// 确保关闭响应体
 	defer resp.Body.Close()
 
+	duration := time.Since(startTime).Milliseconds()
+
+	// 记录模型到网关的响应日志
+	logger.LogResponse(requestID, "model_to_gateway", resp.StatusCode, nil, duration)
+
 	// ========== 步骤 6: 处理响应 ==========
 	if req.Stream {
-		s.handleStreamResponse(ctx, resp, decision, routerCtx.ReturnRouting)
+		s.handleStreamResponse(ctx, resp, decision, routerCtx.ReturnRouting, requestID, startTime)
 	} else {
-		s.handleNonStreamResponse(ctx, resp, decision, routerCtx.ReturnRouting)
+		s.handleNonStreamResponse(ctx, resp, decision, routerCtx.ReturnRouting, requestID, startTime)
 	}
 }
 
@@ -210,7 +225,7 @@ func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
 // 如果请求了路由信息，会在首包中注入。
 // 注意：响应中的 model 字段会被替换为 ExternalModelName。
 func (s *Server) handleStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Response,
-	decision *router.Decision, returnRouting bool) {
+	decision *router.Decision, returnRouting bool, requestID string, startTime time.Time) {
 
 	// ========== 设置 SSE 响应头 ==========
 	ctx.SetContentType("text/event-stream; charset=utf-8")
@@ -234,12 +249,16 @@ func (s *Server) handleStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Respo
 	// ========== 流式传输（替换 model 字段）==========
 	streamer := proxy.NewSSEStreamer(resp.Body, ctx.Response.BodyWriter(), ExternalModelName)
 	if err := streamer.Stream(); err != nil {
-		log.Printf("Stream error: %v", err)
+		logger.Error("Stream error: %v", err)
 		// 只有在不是客户端断开连接的情况下才发送错误事件
 		if !errors.Is(err, context.Canceled) && !strings.Contains(err.Error(), "context canceled") {
 			fmt.Fprintf(ctx, "event: error\ndata: {\"message\": \"%s\"}\n\n", err.Error())
 		}
 	}
+
+	// 记录网关到客户端的响应日志
+	duration := time.Since(startTime).Milliseconds()
+	logger.LogResponse(requestID, "gateway_to_client", fasthttp.StatusOK, map[string]interface{}{"stream": true}, duration)
 }
 
 // handleNonStreamResponse 处理非流式响应
@@ -248,7 +267,7 @@ func (s *Server) handleStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Respo
 // 可选注入路由信息到响应中。
 // 注意：响应中的 model 字段会被替换为 ExternalModelName，隐藏内部模型。
 func (s *Server) handleNonStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Response,
-	decision *router.Decision, returnRouting bool) {
+	decision *router.Decision, returnRouting bool, requestID string, startTime time.Time) {
 
 	// ========== 读取响应体 ==========
 	body, err := io.ReadAll(resp.Body)
@@ -274,6 +293,12 @@ func (s *Server) handleNonStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Re
 	ctx.SetContentType("application/json")
 	ctx.SetStatusCode(resp.StatusCode)
 	ctx.Write(transformed)
+
+	// 记录网关到客户端的响应日志
+	duration := time.Since(startTime).Milliseconds()
+	var respBody map[string]interface{}
+	json.Unmarshal(transformed, &respBody)
+	logger.LogResponse(requestID, "gateway_to_client", resp.StatusCode, respBody, duration)
 }
 
 // transformResponse 转换响应，替换 model 字段并可选注入路由信息
@@ -365,7 +390,7 @@ func (s *Server) sendError(ctx *fasthttp.RequestCtx, statusCode int, errType, me
 
 	data, err := json.Marshal(errResp)
 	if err != nil {
-		log.Printf("Failed to marshal error response: %v", err)
+		logger.Error("Failed to marshal error response: %v", err)
 		ctx.WriteString(`{"error":{"message":"internal server error","type":"internal_error"}}`)
 		return
 	}

@@ -4,21 +4,38 @@
 router:
   # 复杂度阈值（1-10），Phase 2 启用
   complexity_threshold: 5
-  
+
   # 是否在响应中返回路由决策理由
   return_routing_reason: false
-  
+
   # Phase 1: 开启 Bypass，直接路由到默认模型
   bypass_fast_model: true
-  
+
   # Bypass 时的默认模型（small 或 big）
   default_model: "big"
-  
+
   # 降级配置（Phase 2 启用）
   fallback:
     enabled: false
     retry_on_empty: false
     retry_on_error: false
+
+# 日志配置
+logging:
+  # 日志级别: debug, info, warn, error
+  level: "info"
+
+  # 日志文件存放目录
+  # 默认值为 "logs"，会在运行目录下创建 logs 文件夹
+  log_dir: "logs"
+
+  # 内容日志配置（记录请求/响应内容）
+  content_log:
+    # 是否启用内容日志
+    enabled: true
+
+    # 内容日志文件名
+    filename: "content.log"
 
 models:
   # Fast 模型：用于复杂度分析（Phase 2 启用）
@@ -30,7 +47,7 @@ models:
     parameters:
       temperature: 0.1
       max_tokens: 256
-  
+
   # Small 模型：处理简单任务
   small:
     name: "qwen2.5-32b"
@@ -40,7 +57,7 @@ models:
     parameters:
       temperature: 0.7
       max_tokens: 4096
-  
+
   # Big 模型：处理复杂任务
   big:
     name: "deepseek-v3"
