@@ -1,0 +1,52 @@
+# Model Router Gateway 配置文件
+# Phase 1: Bypass 模式 + SSE 透传
+
+router:
+  # 复杂度阈值（1-10），Phase 2 启用
+  complexity_threshold: 5
+  
+  # 是否在响应中返回路由决策理由
+  return_routing_reason: false
+  
+  # Phase 1: 开启 Bypass，直接路由到默认模型
+  bypass_fast_model: true
+  
+  # Bypass 时的默认模型（small 或 big）
+  default_model: "big"
+  
+  # 降级配置（Phase 2 启用）
+  fallback:
+    enabled: false
+    retry_on_empty: false
+    retry_on_error: false
+
+models:
+  # Fast 模型：用于复杂度分析（Phase 2 启用）
+  fast:
+    name: "qwen2.5-7b"
+    api_base: "http://localhost:8000/v1"
+    api_key: "${FAST_API_KEY}"
+    timeout_ms: 5000
+    parameters:
+      temperature: 0.1
+      max_tokens: 256
+  
+  # Small 模型：处理简单任务
+  small:
+    name: "qwen2.5-32b"
+    api_base: "http://localhost:8001/v1"
+    api_key: "${SMALL_API_KEY}"
+    timeout_ms: 30000
+    parameters:
+      temperature: 0.7
+      max_tokens: 4096
+  
+  # Big 模型：处理复杂任务
+  big:
+    name: "deepseek-v3"
+    api_base: "http://localhost:8002/v1"
+    api_key: "${BIG_API_KEY}"
+    timeout_ms: 120000
+    parameters:
+      temperature: 0.7
+      max_tokens: 8192
