@@ -23,6 +23,10 @@ import (
 	"gopkg.in/yaml.v3" // YAML 解析库
 )
 
+// envVarRegex 匹配 ${VAR} 或 ${VAR:default} 格式的环境变量
+// 使用包级变量避免每次调用时重复编译正则表达式
+var envVarRegex = regexp.MustCompile(`\$\{(\w+)(?::([^}]*))?\}`)
+
 // ========== 配置结构体定义 ==========
 
 // Config 根配置结构体
@@ -178,20 +182,11 @@ func Load(path string) (*Config, error) {
 //   - ${VAR}         : 替换为环境变量 VAR 的值，未设置则替换为空字符串
 //   - ${VAR:default} : 替换为环境变量 VAR 的值，未设置则使用 default
 //
-// 参数:
-//   - input: 包含环境变量占位符的字符串
-//
-// 返回:
-//   - 替换后的字符串
+// 使用包级变量 envVarRegex 避免重复编译正则表达式
 func expandEnvVars(input string) string {
-	// 正则表达式匹配 ${VAR} 或 ${VAR:default}
-	// \w+ 匹配变量名（字母、数字、下划线）
-	// (?::([^}]*))? 可选匹配 :default 部分
-	re := regexp.MustCompile(`\$\{(\w+)(?::([^}]*))?\}`)
-
-	return re.ReplaceAllStringFunc(input, func(match string) string {
+	return envVarRegex.ReplaceAllStringFunc(input, func(match string) string {
 		// 提取子匹配组
-		submatches := re.FindStringSubmatch(match)
+		submatches := envVarRegex.FindStringSubmatch(match)
 		if len(submatches) < 2 {
 			return match // 匹配失败，原样返回
 		}

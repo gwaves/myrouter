@@ -23,6 +23,13 @@ import (
 	"myrouter/pkg/models"      // 请求/响应模型
 )
 
+// 超时配置常量
+const (
+	// StreamRequestTimeout 流式请求超时（5分钟）
+	// 流式请求需要较长超时，但不能无限等待
+	StreamRequestTimeout = 5 * time.Minute
+)
+
 // Client HTTP 代理客户端
 type Client struct {
 	// httpClient 复用的 HTTP 客户端实例
@@ -55,55 +62,51 @@ func NewClient() *Client {
 // ProxyRequest 代理请求到目标模型
 //
 // 该方法将聊天完成请求转发到指定的模型 API：
-// 1. 构建完整的 API URL
+// 1. 深拷贝请求对象（避免修改原始请求）
 // 2. 替换 model 字段为实际模型名称
-// 3. 设置必要的 HTTP 头
-// 4. 根据是否流式设置超时
-// 5. 发送请求并返回响应
+// 3. 构建完整的 API URL
+// 4. 设置必要的 HTTP 头
+// 5. 根据是否流式设置超时（流式也有5分钟超时保护）
+// 6. 发送请求并返回响应
 //
 // 参数:
-//   - req:      聊天完成请求（会被修改，model 字段会被替换）
+//   - req:      聊天完成请求（不会被修改）
 //   - modelCfg: 目标模型配置（API 地址、密钥等）
 //   - stream:   是否流式请求（影响超时设置和 Accept 头）
 //
 // 返回:
 //   - *http.Response: HTTP 响应（调用者负责关闭 Body）
 //   - error:          如果请求失败返回错误
-//
-// 使用示例:
-//   resp, err := client.ProxyRequest(req, modelCfg, true)
-//   if err != nil {
-//       return err
-//   }
-//   defer resp.Body.Close()
 func (c *Client) ProxyRequest(req *models.ChatCompletionRequest, modelCfg *config.ModelConfig, stream bool) (*http.Response, error) {
-	// ========== 步骤 1: 构建目标 URL ==========
-	// 根据 APIBase 构建完整的 chat/completions URL
-	targetURL := buildTargetURL(modelCfg.APIBase)
+	// ========== 步骤 1: 深拷贝请求对象 ==========
+	// 避免修改调用者传入的原始请求
+	reqCopy := *req
 
 	// ========== 步骤 2: 替换模型名称 ==========
 	// 将请求中的 model 字段替换为配置中的实际模型名称
 	// 格式通常为 "provider/model"（如 "openai/gpt-4"）
-	req.Model = modelCfg.Name
+	reqCopy.Model = modelCfg.Name
 
-	// ========== 步骤 3: 序列化请求体 ==========
-	reqBody, err := json.Marshal(req)
+	// ========== 步骤 3: 构建目标 URL ==========
+	targetURL := buildTargetURL(modelCfg.APIBase)
+
+	// ========== 步骤 4: 序列化请求体 ==========
+	reqBody, err := json.Marshal(reqCopy)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	// ========== 步骤 4: 创建 HTTP 请求 ==========
+	// ========== 步骤 5: 创建 HTTP 请求 ==========
 	httpReq, err := http.NewRequest("POST", targetURL, bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
-	// ========== 步骤 5: 设置请求头 ==========
+	// ========== 步骤 6: 设置请求头 ==========
 	// Content-Type: 请求体格式
 	httpReq.Header.Set("Content-Type", "application/json")
 
 	// Authorization: API 认证
-	// 使用 Bearer Token 格式
 	httpReq.Header.Set("Authorization", "Bearer "+modelCfg.APIKey)
 
 	// Accept: 流式请求需要 text/event-stream
@@ -111,22 +114,21 @@ func (c *Client) ProxyRequest(req *models.ChatCompletionRequest, modelCfg *confi
 		httpReq.Header.Set("Accept", "text/event-stream")
 	}
 
-	// ========== 步骤 6: 设置超时 ==========
+	// ========== 步骤 7: 设置超时 ==========
 	// 非流式请求：使用配置中的超时时间
-	// 流式请求：不设置超时，保持长连接
-	if !stream {
-		// 将毫秒转换为 Duration
-		timeout := time.Duration(modelCfg.GetTimeoutDuration()) * time.Millisecond
-
-		// 创建带超时的上下文
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel() // 确保资源释放
-
-		// 将上下文附加到请求
-		httpReq = httpReq.WithContext(ctx)
+	// 流式请求：使用 StreamRequestTimeout（5分钟）防止无限挂起
+	var timeout time.Duration
+	if stream {
+		timeout = StreamRequestTimeout
+	} else {
+		timeout = time.Duration(modelCfg.GetTimeoutDuration()) * time.Millisecond
 	}
 
-	// ========== 步骤 7: 发送请求 ==========
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	httpReq = httpReq.WithContext(ctx)
+
+	// ========== 步骤 8: 发送请求 ==========
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("failed to proxy request: %w", err)
@@ -148,8 +150,8 @@ func (c *Client) ProxyRequest(req *models.ChatCompletionRequest, modelCfg *confi
 // 返回:
 //   - 完整的 chat/completions URL
 func buildTargetURL(apiBase string) string {
-	// 移除末尾的斜杠，统一处理
-	apiBase = strings.TrimRight(apiBase, "/")
+	// 使用 TrimSuffix 只移除最后一个斜杠（vs TrimRight 会移除所有尾部斜杠）
+	apiBase = strings.TrimSuffix(apiBase, "/")
 
 	// 情况 1: 如果已经包含完整路径，直接返回
 	if strings.HasSuffix(apiBase, "/v1/chat/completions") {
