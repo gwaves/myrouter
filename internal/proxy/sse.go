@@ -29,6 +29,9 @@ type SSEStreamer struct {
 	reader io.Reader
 	// writer 下游响应流（写给客户端）
 	writer io.Writer
+	// externalModelName 对外暴露的模型名称
+	// 用于替换响应中的内部模型名
+	externalModelName string
 }
 
 // NewSSEStreamer 创建新的 SSE 流处理器
@@ -36,19 +39,21 @@ type SSEStreamer struct {
 // 参数:
 //   - reader: 上游响应的 Body（通常是 http.Response.Body）
 //   - writer: 下游响应的写入器（通常是 http.ResponseWriter）
+//   - externalModelName: 对外暴露的模型名称，用于替换响应中的 model 字段
 //
 // 返回:
 //   - *SSEStreamer: 新创建的流处理器
 //
 // 使用示例:
-//   streamer := NewSSEStreamer(resp.Body, w)
+//   streamer := NewSSEStreamer(resp.Body, w, "my-model")
 //   if err := streamer.Stream(); err != nil {
 //       log.Printf("Stream error: %v", err)
 //   }
-func NewSSEStreamer(reader io.Reader, writer io.Writer) *SSEStreamer {
+func NewSSEStreamer(reader io.Reader, writer io.Writer, externalModelName string) *SSEStreamer {
 	return &SSEStreamer{
-		reader: reader,
-		writer: writer,
+		reader:            reader,
+		writer:            writer,
+		externalModelName: externalModelName,
 	}
 }
 
@@ -111,7 +116,7 @@ func (s *SSEStreamer) Stream() error {
 // 处理逻辑:
 //   - 空行: 表示一个 SSE 事件结束，转发空行
 //   - [DONE]: 流结束标记，设置 doneSent 标志
-//   - data: 开头的行: 解析并转换 JSON 内容
+//   - data: 开头的行: 解析并转换 JSON 内容（替换 model 字段）
 //   - 其他: 原样转发（如 event: 等字段）
 //
 // 参数:
@@ -125,8 +130,8 @@ func (s *SSEStreamer) processLine(writer *bufio.Writer, line string, doneSent *b
 	// ========== 情况 1: 空行 ==========
 	// SSE 协议中，空行表示一个事件结束
 	if line == "" {
-		fmt.Fprintln(writer)  // 输出空行
-		writer.Flush()        // 立即刷新，确保客户端收到
+		fmt.Fprintln(writer) // 输出空行
+		writer.Flush()       // 立即刷新，确保客户端收到
 		return
 	}
 
@@ -142,8 +147,8 @@ func (s *SSEStreamer) processLine(writer *bufio.Writer, line string, doneSent *b
 	// ========== 情况 3: 数据行 ==========
 	// 以 "data: " 开头的行包含实际的 JSON 数据
 	if strings.HasPrefix(line, "data: ") {
-		// 尝试转换数据行
-		transformed, err := transformSSELine(line)
+		// 尝试转换数据行，替换 model 字段
+		transformed, err := s.transformSSELine(line)
 		if err != nil {
 			// 转换失败，原样输出
 			fmt.Fprintf(writer, "%s\n", line)
@@ -163,12 +168,9 @@ func (s *SSEStreamer) processLine(writer *bufio.Writer, line string, doneSent *b
 // 转换逻辑:
 // 1. 提取 "data: " 后的 JSON 内容
 // 2. 解析为 ChatCompletionStreamResponse
-// 3. 处理 reasoning_content 字段（DeepSeek 等模型）
-// 4. 重新序列化为 JSON
-//
-// reasoning_content 处理:
-//   - 如果 reasoning_content 非空，保留该字段
-//   - 如果 reasoning_content 为空，清空后让 omitempty 生效（不输出）
+// 3. 将 model 字段替换为 externalModelName（隐藏内部模型）
+// 4. 处理 reasoning_content 字段（DeepSeek 等模型）
+// 5. 重新序列化为 JSON
 //
 // 参数:
 //   - line: 原始 SSE 数据行
@@ -176,7 +178,7 @@ func (s *SSEStreamer) processLine(writer *bufio.Writer, line string, doneSent *b
 // 返回:
 //   - 转换后的数据行（包含 "data: " 前缀）
 //   - 错误（如果处理失败）
-func transformSSELine(line string) (string, error) {
+func (s *SSEStreamer) transformSSELine(line string) (string, error) {
 	// 提取 "data: " 后的内容
 	// 兼容多空格情况：先找到冒号，再取后面的内容
 	content := line
@@ -196,6 +198,9 @@ func transformSSELine(line string) (string, error) {
 		// JSON 解析失败，原样返回
 		return line, nil
 	}
+
+	// 替换 model 字段为对外暴露的名称，隐藏内部模型
+	chunk.Model = s.externalModelName
 
 	// 处理 reasoning_content 字段
 	// 这是为了兼容 DeepSeek 等具有推理能力的模型

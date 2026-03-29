@@ -28,6 +28,10 @@ import (
 	"myrouter/pkg/models"      // 数据模型
 )
 
+// ExternalModelName 对外暴露的模型名称
+// 客户端应该使用这个名称发送请求，网关内部决定路由到哪个实际模型
+const ExternalModelName = "my-model"
+
 // Server HTTP 服务器结构体
 type Server struct {
 	// config 全局配置引用
@@ -142,6 +146,13 @@ func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	// 验证 model 字段必须是 ExternalModelName
+	if req.Model != ExternalModelName {
+		s.sendError(ctx, fasthttp.StatusBadRequest, "invalid_request_error",
+			fmt.Sprintf("Invalid model '%s'. Only '%s' is supported.", req.Model, ExternalModelName), "model")
+		return
+	}
+
 	// ========== 步骤 3: 构建路由上下文 ==========
 	routerCtx := router.Context{
 		// 使用 fasthttp 请求 ID 作为追踪标识
@@ -190,6 +201,7 @@ func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
 //
 // 设置 SSE 响应头，使用 SSEStreamer 处理流数据。
 // 如果请求了路由信息，会在首包中注入。
+// 注意：响应中的 model 字段会被替换为 ExternalModelName。
 func (s *Server) handleStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Response,
 	decision *router.Decision, returnRouting bool) {
 
@@ -212,8 +224,8 @@ func (s *Server) handleStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Respo
 		fmt.Fprintf(ctx, "event: routing_info\ndata: %s\n\n", infoData)
 	}
 
-	// ========== 流式传输 ==========
-	streamer := proxy.NewSSEStreamer(resp.Body, ctx.Response.BodyWriter())
+	// ========== 流式传输（替换 model 字段）==========
+	streamer := proxy.NewSSEStreamer(resp.Body, ctx.Response.BodyWriter(), ExternalModelName)
 	if err := streamer.Stream(); err != nil {
 		log.Printf("Stream error: %v", err)
 		// 只有在不是客户端断开连接的情况下才发送错误事件
@@ -227,6 +239,7 @@ func (s *Server) handleStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Respo
 //
 // 读取完整响应体，进行转换后返回给客户端。
 // 可选注入路由信息到响应中。
+// 注意：响应中的 model 字段会被替换为 ExternalModelName，隐藏内部模型。
 func (s *Server) handleNonStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Response,
 	decision *router.Decision, returnRouting bool) {
 
@@ -238,17 +251,8 @@ func (s *Server) handleNonStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Re
 		return
 	}
 
-	// ========== 转换响应 ==========
-	transformed, err := proxy.TransformNonStreamResponse(body)
-	if err != nil {
-		// 转换失败，使用原始响应
-		transformed = body
-	}
-
-	// ========== 注入路由信息（可选）==========
-	if returnRouting {
-		transformed = injectRoutingInfo(transformed, decision)
-	}
+	// ========== 转换响应（替换 model 字段）==========
+	transformed := s.transformResponse(body, decision, returnRouting)
 
 	// ========== 复制响应头 ==========
 	for key, values := range resp.Header {
@@ -263,22 +267,27 @@ func (s *Server) handleNonStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Re
 	ctx.Write(transformed)
 }
 
-// injectRoutingInfo 将路由信息注入到非流式响应中
-//
-// 将路由决策信息添加到响应 JSON 的 routing_info 字段
-func injectRoutingInfo(data []byte, decision *router.Decision) []byte {
+// transformResponse 转换响应，替换 model 字段并可选注入路由信息
+func (s *Server) transformResponse(data []byte, decision *router.Decision, returnRouting bool) []byte {
 	var resp map[string]interface{}
 	if err := json.Unmarshal(data, &resp); err != nil {
+		// 解析失败，原样返回
 		return data
 	}
 
-	routingInfo := map[string]interface{}{
-		"selected_model":   decision.SelectedModel,
-		"complexity_score": decision.ComplexityScore,
-		"reason":           decision.Reason,
-		"bypassed":         decision.Bypassed,
+	// 将 model 字段替换为 ExternalModelName，隐藏内部模型
+	resp["model"] = ExternalModelName
+
+	// 可选：注入路由信息
+	if returnRouting {
+		routingInfo := map[string]interface{}{
+			"selected_model":   decision.SelectedModel,
+			"complexity_score": decision.ComplexityScore,
+			"reason":           decision.Reason,
+			"bypassed":         decision.Bypassed,
+		}
+		resp["routing_info"] = routingInfo
 	}
-	resp["routing_info"] = routingInfo
 
 	result, _ := json.Marshal(resp)
 	return result
@@ -286,43 +295,23 @@ func injectRoutingInfo(data []byte, decision *router.Decision) []byte {
 
 // handleModels 模型列表处理器
 //
-// 返回当前配置的模型列表，格式兼容 OpenAI API：
+// 只对外暴露 ExternalModelName，隐藏内部路由细节。
+// 返回格式兼容 OpenAI API：
 // {
 //   "object": "list",
 //   "data": [
-//     {"id": "fast", "object": "model", ...},
-//     {"id": "small", "object": "model", ...},
-//     ...
+//     {"id": "my-model", "object": "model", ...}
 //   ]
 // }
-// 只返回已配置（APIBase 非空）的模型
 func (s *Server) handleModels(ctx *fasthttp.RequestCtx) {
-	data := []map[string]interface{}{}
-
-	// 只添加已配置的模型
-	if s.config.Models.Fast.APIBase != "" {
-		data = append(data, map[string]interface{}{
-			"id":       "fast",
+	// 只对外暴露 my-model，隐藏内部 fast/small/big 模型
+	data := []map[string]interface{}{
+		{
+			"id":       ExternalModelName,
 			"object":   "model",
 			"created":  1704067200,
 			"owned_by": "myrouter",
-		})
-	}
-	if s.config.Models.Small.APIBase != "" {
-		data = append(data, map[string]interface{}{
-			"id":       "small",
-			"object":   "model",
-			"created":  1704067200,
-			"owned_by": "myrouter",
-		})
-	}
-	if s.config.Models.Big.APIBase != "" {
-		data = append(data, map[string]interface{}{
-			"id":       "big",
-			"object":   "model",
-			"created":  1704067200,
-			"owned_by": "myrouter",
-		})
+		},
 	}
 
 	models := map[string]interface{}{
