@@ -33,9 +33,6 @@ import (
 // 客户端应该使用这个名称发送请求，网关内部决定路由到哪个实际模型
 const ExternalModelName = "my-model"
 
-// MaxMessages 最大消息历史长度，防止消息数组过大导致上下文截断
-const MaxMessages = 50
-
 // Server HTTP 服务器结构体
 type Server struct {
 	// config 全局配置引用
@@ -153,14 +150,6 @@ func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
 
 	// 记录客户端到网关的请求日志
 	logger.LogRequest(requestID, "client_to_gateway", "POST", "/v1/chat/completions", req.Model, req)
-
-	// ========== 步骤 2.5: 截断消息历史 ==========
-	// 防止消息数组过大导致上下文截断和请求体过大
-	originalCount := len(req.Messages)
-	req.Messages = truncateMessages(req.Messages, MaxMessages)
-	if len(req.Messages) < originalCount {
-		logger.Warn("[Request %s] Messages truncated from %d to %d", requestID, originalCount, len(req.Messages))
-	}
 
 	// ========== 步骤 2: 验证请求 ==========
 	// messages 是必需字段，不能为空
@@ -406,50 +395,4 @@ func (s *Server) sendError(ctx *fasthttp.RequestCtx, statusCode int, errType, me
 		return
 	}
 	ctx.Write(data)
-}
-
-// truncateMessages 截断消息历史，保留最近 N 条消息
-//
-// 参数:
-//   - messages: 原始消息数组
-//   - max: 最大保留消息数
-//
-// 返回:
-//   - []models.ChatMessage: 截断后的消息数组
-//
-// 策略:
-// 1. 保留第一条 system 消息（如果存在）
-// 2. 保留最近 max-1 条消息
-func truncateMessages(messages []models.ChatMessage, max int) []models.ChatMessage {
-	if len(messages) <= max {
-		return messages
-	}
-
-	// 查找第一条 system 消息的位置
-	systemIdx := -1
-	for i, msg := range messages {
-		if msg.Role == "system" {
-			systemIdx = i
-			break
-		}
-	}
-
-	// 如果没有 system 消息，直接保留最后 max 条
-	if systemIdx == -1 {
-		return messages[len(messages)-max:]
-	}
-
-	// 有 system 消息时：保留 system + 最近 max-1 条
-	result := make([]models.ChatMessage, 0, max)
-	result = append(result, messages[systemIdx])
-
-	// 剩余可保留的消息数
-	remaining := max - 1
-	startIdx := len(messages) - remaining
-	if startIdx < systemIdx+1 {
-		startIdx = systemIdx + 1
-	}
-	result = append(result, messages[startIdx:]...)
-
-	return result
 }
