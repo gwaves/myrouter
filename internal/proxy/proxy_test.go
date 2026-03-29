@@ -87,6 +87,7 @@ func TestClient_ProxyRequest_NonStream(t *testing.T) {
 		Messages: []models.ChatMessage{{Role: "user", Content: "hello"}},
 	}
 	modelCfg := &config.ModelConfig{
+		Name:      "test-model",
 		APIBase:   mockServer.URL,
 		APIKey:    "test-api-key",
 		TimeoutMS: 30000,
@@ -118,6 +119,7 @@ func TestClient_ProxyRequest_Stream(t *testing.T) {
 		Stream:   true,
 	}
 	modelCfg := &config.ModelConfig{
+		Name:      "test-model",
 		APIBase:   mockServer.URL,
 		APIKey:    "test-api-key",
 		TimeoutMS: 30000,

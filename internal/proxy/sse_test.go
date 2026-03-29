@@ -28,9 +28,10 @@ data: [DONE]
 	require.NoError(t, err)
 
 	output := writer.String()
-	// 验证输出行
+	// 验证输出行 (SSE 格式包含空行作为事件分隔符)
 	lines := strings.Split(strings.TrimSpace(output), "\n")
-	assert.Len(t, lines, 3)
+	// 应该有 5 行: data + 空行 + data + 空行 + [DONE]
+	assert.Len(t, lines, 5)
 	assert.True(t, strings.Contains(output, "data:"))
 	assert.True(t, strings.Contains(output, "[DONE]"))
 }
@@ -73,7 +74,8 @@ data: {"test":2}
 	require.NoError(t, err)
 
 	output := writer.String()
-	// 空行应该被过滤
+	// SSE 格式包含空行作为事件分隔符
+	// 注意：Stream() 会自动添加 data: [DONE] 标记
 	lines := strings.Split(output, "\n")
 	nonEmptyLines := 0
 	for _, line := range lines {
@@ -81,7 +83,8 @@ data: {"test":2}
 			nonEmptyLines++
 		}
 	}
-	assert.Equal(t, 2, nonEmptyLines)
+	// 2 个 data: 行 + 自动添加的 [DONE] 行 = 3
+	assert.Equal(t, 3, nonEmptyLines)
 }
 
 // TestTransformSSELine_Normal 测试正常 SSE 行转换

@@ -262,9 +262,9 @@ func TestChatMessageDelta_OmitEmpty(t *testing.T) {
 	assert.Equal(t, "hello", parsed["content"])
 	_, hasRole := parsed["role"]
 	assert.False(t, hasRole)
-	// reasoning_content 现在始终存在（即使是空字符串）
+	// reasoning_content 应该被 omitempty 省略（空字符串时）
 	_, hasReasoning := parsed["reasoning_content"]
-	assert.True(t, hasReasoning)
+	assert.False(t, hasReasoning)
 }
 
 // TestUsage_Serialization 测试 Usage 序列化
