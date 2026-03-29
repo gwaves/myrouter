@@ -1,33 +1,55 @@
-// internal/server/server.go
+// internal/server/server.go - HTTP 服务器处理模块
+//
+// 该模块是网关的核心 HTTP 处理层，负责：
+// 1. 路由 HTTP 请求到对应的处理器
+// 2. 解析和验证请求
+// 3. 调用路由器做决策
+// 4. 代理请求到目标模型
+// 5. 处理流式和非流式响应
+// 6. 错误处理和响应格式化
+
 package server
 
 import (
-	"context"
-	"encoding/json"
-	"fmt"
-	"io"
-	"log"
-	"net/http"
-	"strings"
-	"time"
+	"context"       // 上下文
+	"encoding/json" // JSON 处理
+	"fmt"           // 格式化
+	"io"            // IO 操作
+	"log"           // 日志
+	"net/http"      // HTTP 相关常量
+	"strings"       // 字符串处理
+	"time"          // 时间
 
-	"github.com/valyala/fasthttp"
+	"github.com/valyala/fasthttp" // 高性能 HTTP 框架
 
-	"myrouter/internal/config"
-	"myrouter/internal/proxy"
-	"myrouter/internal/router"
-	"myrouter/pkg/models"
+	"myrouter/internal/config" // 配置
+	"myrouter/internal/proxy"  // 代理客户端
+	"myrouter/internal/router" // 路由器
+	"myrouter/pkg/models"      // 数据模型
 )
 
-// Server HTTP 服务器
+// Server HTTP 服务器结构体
 type Server struct {
-	config      *config.Config
-	router      *router.Router
+	// config 全局配置引用
+	config *config.Config
+
+	// router 路由决策器
+	router *router.Router
+
+	// proxyClient HTTP 代理客户端
 	proxyClient *proxy.Client
-	version     string
+
+	// version 服务器版本号
+	version string
 }
 
-// New 创建服务器
+// New 创建新的服务器实例
+//
+// 参数:
+//   - cfg: 全局配置对象
+//
+// 返回:
+//   - *Server: 初始化好的服务器实例
 func New(cfg *config.Config) *Server {
 	return &Server{
 		config:      cfg,
@@ -38,23 +60,46 @@ func New(cfg *config.Config) *Server {
 }
 
 // Handler 返回 fasthttp 请求处理器
+//
+// 这是处理所有 HTTP 请求的入口点，根据路径和方法分发到对应的处理器：
+//   - GET  /health              -> handleHealth
+//   - POST /v1/chat/completions -> handleChatCompletions
+//   - GET  /v1/models           -> handleModels
+//   - 其他                      -> handleNotFound
+//
+// 参数:
+//   - ctx: fasthttp 请求上下文
 func (s *Server) Handler(ctx *fasthttp.RequestCtx) {
+	// 获取请求路径和方法
 	path := string(ctx.Path())
 	method := string(ctx.Method())
 
+	// 路由分发
 	switch {
+	// 健康检查端点
 	case path == "/health" && method == "GET":
 		s.handleHealth(ctx)
+
+	// OpenAI 兼容的聊天补全端点（核心功能）
 	case path == "/v1/chat/completions" && method == "POST":
 		s.handleChatCompletions(ctx)
+
+	// 模型列表端点
 	case path == "/v1/models" && method == "GET":
 		s.handleModels(ctx)
+
+	// 未匹配的端点
 	default:
 		s.handleNotFound(ctx)
 	}
 }
 
-// handleHealth 健康检查
+// handleHealth 健康检查处理器
+//
+// 返回服务器状态信息，用于负载均衡和健康监控：
+//   - status:    "healthy" 表示正常
+//   - version:   服务器版本
+//   - timestamp: 当前 UTC 时间
 func (s *Server) handleHealth(ctx *fasthttp.RequestCtx) {
 	resp := models.HealthResponse{
 		Status:    "healthy",
@@ -62,59 +107,78 @@ func (s *Server) handleHealth(ctx *fasthttp.RequestCtx) {
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
 	}
 
+	// 设置响应头
 	ctx.SetContentType("application/json")
 	ctx.SetStatusCode(fasthttp.StatusOK)
-	
+
+	// 序列化并返回
 	data, _ := json.Marshal(resp)
 	ctx.Write(data)
 }
 
-// handleChatCompletions 聊天补全
+// handleChatCompletions 聊天补全处理器（核心接口）
+//
+// 处理流程:
+// 1. 解析请求体
+// 2. 验证必需字段
+// 3. 构建路由上下文
+// 4. 执行路由决策
+// 5. 代理请求到目标模型
+// 6. 处理响应（流式或非流式）
 func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
-	// 解析请求
+	// ========== 步骤 1: 解析请求 ==========
 	var req models.ChatCompletionRequest
 	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
-		s.sendError(ctx, fasthttp.StatusBadRequest, "invalid_request_error", 
+		s.sendError(ctx, fasthttp.StatusBadRequest, "invalid_request_error",
 			"Failed to parse request body: "+err.Error(), "")
 		return
 	}
 
-	// 验证必需字段
+	// ========== 步骤 2: 验证请求 ==========
+	// messages 是必需字段，不能为空
 	if len(req.Messages) == 0 {
-		s.sendError(ctx, fasthttp.StatusBadRequest, "invalid_request_error", 
+		s.sendError(ctx, fasthttp.StatusBadRequest, "invalid_request_error",
 			"messages is required and cannot be empty", "messages")
 		return
 	}
 
-	// 构建路由上下文
+	// ========== 步骤 3: 构建路由上下文 ==========
 	routerCtx := router.Context{
-		RequestID:       fmt.Sprintf("%d", ctx.ID()),
-		ForceModel:      router.ParseForceModel(string(ctx.Request.Header.Peek("X-Force-Model"))),
-		ReturnRouting:   router.ShouldReturnRouting(string(ctx.Request.Header.Peek("X-Return-Routing"))),
+		// 使用 fasthttp 请求 ID 作为追踪标识
+		RequestID: fmt.Sprintf("%d", ctx.ID()),
+
+		// 从 X-Force-Model 头获取强制模型
+		ForceModel: router.ParseForceModel(string(ctx.Request.Header.Peek("X-Force-Model"))),
+
+		// 从 X-Return-Routing 头判断是否返回路由信息
+		ReturnRouting: router.ShouldReturnRouting(string(ctx.Request.Header.Peek("X-Return-Routing"))),
+
+		// 保存原始请求引用
 		OriginalRequest: &req,
 	}
 
-	// 路由决策
+	// ========== 步骤 4: 路由决策 ==========
 	decision, err := s.router.MakeDecision(routerCtx)
 	if err != nil {
 		s.sendError(ctx, fasthttp.StatusBadRequest, "invalid_request_error", err.Error(), "")
 		return
 	}
 
-	// 日志
-	log.Printf("[Request %s] Selected model: %s, reason: %s", 
+	// 记录路由决策日志
+	log.Printf("[Request %s] Selected model: %s, reason: %s",
 		routerCtx.RequestID, decision.SelectedModel, decision.Reason)
 
-	// 代理请求
+	// ========== 步骤 5: 代理请求 ==========
 	resp, err := s.proxyClient.ProxyRequest(&req, decision.TargetConfig, req.Stream)
 	if err != nil {
-		s.sendError(ctx, fasthttp.StatusServiceUnavailable, "model_not_available", 
+		s.sendError(ctx, fasthttp.StatusServiceUnavailable, "model_not_available",
 			"Failed to connect to model: "+err.Error(), "")
 		return
 	}
+	// 确保关闭响应体
 	defer resp.Body.Close()
 
-	// 处理响应
+	// ========== 步骤 6: 处理响应 ==========
 	if req.Stream {
 		s.handleStreamResponse(ctx, resp, decision, routerCtx.ReturnRouting)
 	} else {
@@ -122,17 +186,20 @@ func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
 	}
 }
 
-// handleStreamResponse 处理流式响应
-func (s *Server) handleStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Response, 
+// handleStreamResponse 处理流式响应（SSE）
+//
+// 设置 SSE 响应头，使用 SSEStreamer 处理流数据。
+// 如果请求了路由信息，会在首包中注入。
+func (s *Server) handleStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Response,
 	decision *router.Decision, returnRouting bool) {
-	
-	// 设置 SSE 响应头
+
+	// ========== 设置 SSE 响应头 ==========
 	ctx.SetContentType("text/event-stream; charset=utf-8")
 	ctx.Response.Header.Set("Cache-Control", "no-cache")
 	ctx.Response.Header.Set("Connection", "keep-alive")
 	ctx.SetStatusCode(fasthttp.StatusOK)
 
-	// 可选：在首包中注入路由信息
+	// ========== 注入路由信息（可选）==========
 	if returnRouting {
 		routingInfo := models.RoutingInfo{
 			SelectedModel:   decision.SelectedModel,
@@ -141,10 +208,11 @@ func (s *Server) handleStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Respo
 			Bypassed:        decision.Bypassed,
 		}
 		infoData, _ := json.Marshal(routingInfo)
+		// 使用 event: routing_info 格式发送
 		fmt.Fprintf(ctx, "event: routing_info\ndata: %s\n\n", infoData)
 	}
 
-	// 使用 SSE 流处理器
+	// ========== 流式传输 ==========
 	streamer := proxy.NewSSEStreamer(resp.Body, ctx.Response.BodyWriter())
 	if err := streamer.Stream(); err != nil {
 		log.Printf("Stream error: %v", err)
@@ -156,42 +224,48 @@ func (s *Server) handleStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Respo
 }
 
 // handleNonStreamResponse 处理非流式响应
+//
+// 读取完整响应体，进行转换后返回给客户端。
+// 可选注入路由信息到响应中。
 func (s *Server) handleNonStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Response,
 	decision *router.Decision, returnRouting bool) {
 
-	// 读取响应体
+	// ========== 读取响应体 ==========
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		s.sendError(ctx, fasthttp.StatusServiceUnavailable, "gateway_error", 
+		s.sendError(ctx, fasthttp.StatusServiceUnavailable, "gateway_error",
 			"Failed to read response: "+err.Error(), "")
 		return
 	}
 
-	// 转换响应
+	// ========== 转换响应 ==========
 	transformed, err := proxy.TransformNonStreamResponse(body)
 	if err != nil {
 		// 转换失败，使用原始响应
 		transformed = body
 	}
 
-	// 如果需要返回路由信息，注入到响应中
+	// ========== 注入路由信息（可选）==========
 	if returnRouting {
 		transformed = injectRoutingInfo(transformed, decision)
 	}
 
-	// 复制响应头
+	// ========== 复制响应头 ==========
 	for key, values := range resp.Header {
 		for _, value := range values {
 			ctx.Response.Header.Set(key, value)
 		}
 	}
 
+	// ========== 返回响应 ==========
 	ctx.SetContentType("application/json")
 	ctx.SetStatusCode(resp.StatusCode)
 	ctx.Write(transformed)
 }
 
-// injectRoutingInfo 注入路由信息到响应
+// injectRoutingInfo 将路由信息注入到非流式响应中
+//
+// 将路由决策信息添加到响应 JSON 的 routing_info 字段
 func injectRoutingInfo(data []byte, decision *router.Decision) []byte {
 	var resp map[string]interface{}
 	if err := json.Unmarshal(data, &resp); err != nil {
@@ -210,33 +284,44 @@ func injectRoutingInfo(data []byte, decision *router.Decision) []byte {
 	return result
 }
 
-// handleModels 模型列表
+// handleModels 模型列表处理器
+//
+// 返回当前配置的模型列表，格式兼容 OpenAI API：
+// {
+//   "object": "list",
+//   "data": [
+//     {"id": "fast", "object": "model", ...},
+//     {"id": "small", "object": "model", ...},
+//     ...
+//   ]
+// }
+// 只返回已配置（APIBase 非空）的模型
 func (s *Server) handleModels(ctx *fasthttp.RequestCtx) {
-	// 返回实际配置的模型列表
 	data := []map[string]interface{}{}
-	
+
+	// 只添加已配置的模型
 	if s.config.Models.Fast.APIBase != "" {
 		data = append(data, map[string]interface{}{
-			"id":        "fast",
-			"object":    "model",
-			"created":   1704067200,
-			"owned_by":  "myrouter",
+			"id":       "fast",
+			"object":   "model",
+			"created":  1704067200,
+			"owned_by": "myrouter",
 		})
 	}
 	if s.config.Models.Small.APIBase != "" {
 		data = append(data, map[string]interface{}{
-			"id":        "small",
-			"object":    "model",
-			"created":   1704067200,
-			"owned_by":  "myrouter",
+			"id":       "small",
+			"object":   "model",
+			"created":  1704067200,
+			"owned_by": "myrouter",
 		})
 	}
 	if s.config.Models.Big.APIBase != "" {
 		data = append(data, map[string]interface{}{
-			"id":        "big",
-			"object":    "model",
-			"created":   1704067200,
-			"owned_by":  "myrouter",
+			"id":       "big",
+			"object":   "model",
+			"created":  1704067200,
+			"owned_by": "myrouter",
 		})
 	}
 
@@ -247,18 +332,27 @@ func (s *Server) handleModels(ctx *fasthttp.RequestCtx) {
 
 	ctx.SetContentType("application/json; charset=utf-8")
 	ctx.SetStatusCode(fasthttp.StatusOK)
-	
+
 	respData, _ := json.Marshal(models)
 	ctx.Write(respData)
 }
 
-// handleNotFound 404
+// handleNotFound 404 处理器
+//
+// 处理未匹配的路由
 func (s *Server) handleNotFound(ctx *fasthttp.RequestCtx) {
-	s.sendError(ctx, fasthttp.StatusNotFound, "not_found", 
+	s.sendError(ctx, fasthttp.StatusNotFound, "not_found",
 		fmt.Sprintf("The requested endpoint %s was not found", ctx.Path()), "")
 }
 
 // sendError 发送错误响应
+//
+// 参数:
+//   - ctx:        请求上下文
+//   - statusCode: HTTP 状态码
+//   - errType:    错误类型（如 "invalid_request_error"）
+//   - message:    错误消息
+//   - code:       错误代码（可选）
 func (s *Server) sendError(ctx *fasthttp.RequestCtx, statusCode int, errType, message, code string) {
 	errResp := models.ErrorResponse{
 		Error: models.ErrorDetail{
@@ -270,7 +364,7 @@ func (s *Server) sendError(ctx *fasthttp.RequestCtx, statusCode int, errType, me
 
 	ctx.SetContentType("application/json; charset=utf-8")
 	ctx.SetStatusCode(statusCode)
-	
+
 	data, _ := json.Marshal(errResp)
 	ctx.Write(data)
 }
