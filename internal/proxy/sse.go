@@ -3,7 +3,6 @@ package proxy
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -28,56 +27,69 @@ func NewSSEStreamer(reader io.Reader, writer io.Writer) *SSEStreamer {
 
 // Stream 处理 SSE 流
 func (s *SSEStreamer) Stream() error {
-	scanner := bufio.NewScanner(s.reader)
-	scanner.Split(scanSSELines)
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		
-		// 处理空行
-		if line == "" {
-			continue
-		}
-
-		// 转换数据行
-		if strings.HasPrefix(line, "data: ") {
-			transformed, err := transformSSELine(line)
-			if err != nil {
-				// 转换失败，原样输出
-				fmt.Fprintln(s.writer, line)
-			} else {
-				fmt.Fprintln(s.writer, transformed)
+	reader := bufio.NewReader(s.reader)
+	doneSent := false
+	writer := bufio.NewWriter(s.writer)
+	
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			if err == io.EOF {
+				// 处理剩余数据
+				if len(line) > 0 {
+					s.processLine(writer, line, &doneSent)
+				}
+				writer.Flush()
+				break
 			}
-		} else {
-			// 非数据行（如 event: 等），原样输出
-			fmt.Fprintln(s.writer, line)
+			writer.Flush()
+			return err
 		}
+		
+		// 处理行（包括空行）
+		s.processLine(writer, line, &doneSent)
 	}
 
-	return scanner.Err()
+	// 如果后端没有发送 [DONE]，则添加结束标记
+	if !doneSent {
+		fmt.Fprint(writer, "data: [DONE]\n\n")
+		writer.Flush()
+	}
+
+	return nil
 }
 
-// scanSSELines 扫描 SSE 行（保留换行符）
-func scanSSELines(data []byte, atEOF bool) (advance int, token []byte, err error) {
-	if atEOF && len(data) == 0 {
-		return 0, nil, nil
+// processLine 处理单行
+func (s *SSEStreamer) processLine(writer *bufio.Writer, line string, doneSent *bool) {
+	line = strings.TrimRight(line, "\r\n")
+	
+	// 空行表示 SSE 事件结束
+	if line == "" {
+		fmt.Fprintln(writer)
+		writer.Flush()
+		return
+	}
+	
+	// 检查是否是 [DONE] 标记
+	if strings.Contains(line, "[DONE]") {
+		*doneSent = true
+		fmt.Fprintf(writer, "%s\n\n", line)
+		writer.Flush()
+		return
 	}
 
-	// 查找 \n\n（SSE 块结束标记）
-	if i := bytes.Index(data, []byte("\n\n")); i >= 0 {
-		return i + 2, data[:i], nil
+	// 转换数据行
+	if strings.HasPrefix(line, "data: ") {
+		transformed, err := transformSSELine(line)
+		if err != nil {
+			fmt.Fprintf(writer, "%s\n", line)
+		} else {
+			fmt.Fprintf(writer, "%s\n", transformed)
+		}
+	} else {
+		// 非数据行（如 event: 等），原样输出
+		fmt.Fprintf(writer, "%s\n", line)
 	}
-
-	// 查找单个 \n
-	if i := bytes.IndexByte(data, '\n'); i >= 0 {
-		return i + 1, data[:i], nil
-	}
-
-	if atEOF {
-		return len(data), data, nil
-	}
-
-	return 0, nil, nil
 }
 
 // transformSSELine 转换 SSE 数据行
@@ -100,15 +112,17 @@ func transformSSELine(line string) (string, error) {
 		return line, nil
 	}
 
-	// 为每个 choice 的 delta 添加 reasoning_content
+	// 只为包含 reasoning_content 的 delta 添加该字段（且不为空时）
 	for i := range chunk.Choices {
-		if chunk.Choices[i].Delta.ReasoningContent == "" {
-			// 显式设置为空字符串（确保字段存在）
+		if chunk.Choices[i].Delta.ReasoningContent != "" {
+			// 保留非空的 reasoning_content
+		} else {
+			// 清空 reasoning_content，让 omitempty 生效
 			chunk.Choices[i].Delta.ReasoningContent = ""
 		}
 	}
 
-	// 重新编码
+	// 重新编码（使用 omitempty）
 	transformed, err := json.Marshal(chunk)
 	if err != nil {
 		return line, err

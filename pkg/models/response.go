@@ -43,7 +43,7 @@ type ChatCompletionStreamChoice struct {
 type ChatMessageDelta struct {
 	Role             string     `json:"role,omitempty"`
 	Content          string     `json:"content,omitempty"`
-	ReasoningContent string     `json:"reasoning_content,omitempty"`
+	ReasoningContent string     `json:"reasoning_content,omitempty"` // 使用 omitempty，空字符串时不序列化
 	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
 }
 

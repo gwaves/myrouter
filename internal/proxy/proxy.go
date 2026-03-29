@@ -38,6 +38,9 @@ func (c *Client) ProxyRequest(req *models.ChatCompletionRequest, modelCfg *confi
 	// 构建目标 URL
 	targetURL := buildTargetURL(modelCfg.APIBase)
 
+	// 替换 model 字段为实际模型名称（bifrost 需要 provider/model 格式）
+	req.Model = modelCfg.Name
+
 	// 准备请求体
 	reqBody, err := json.Marshal(req)
 	if err != nil {
@@ -57,11 +60,13 @@ func (c *Client) ProxyRequest(req *models.ChatCompletionRequest, modelCfg *confi
 		httpReq.Header.Set("Accept", "text/event-stream")
 	}
 
-	// 设置超时
-	timeout := time.Duration(modelCfg.GetTimeoutDuration()) * time.Millisecond
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	httpReq = httpReq.WithContext(ctx)
+	// 设置超时（流式请求使用更长的超时或不超时）
+	if !stream {
+		timeout := time.Duration(modelCfg.GetTimeoutDuration()) * time.Millisecond
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		httpReq = httpReq.WithContext(ctx)
+	}
 
 	// 发送请求
 	resp, err := c.httpClient.Do(httpReq)

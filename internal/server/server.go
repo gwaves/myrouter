@@ -2,11 +2,13 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/valyala/fasthttp"
@@ -86,7 +88,7 @@ func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
 
 	// 构建路由上下文
 	routerCtx := router.Context{
-		RequestID:       string(ctx.ID()),
+		RequestID:       fmt.Sprintf("%d", ctx.ID()),
 		ForceModel:      router.ParseForceModel(string(ctx.Request.Header.Peek("X-Force-Model"))),
 		ReturnRouting:   router.ShouldReturnRouting(string(ctx.Request.Header.Peek("X-Return-Routing"))),
 		OriginalRequest: &req,
@@ -146,8 +148,10 @@ func (s *Server) handleStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Respo
 	streamer := proxy.NewSSEStreamer(resp.Body, ctx.Response.BodyWriter())
 	if err := streamer.Stream(); err != nil {
 		log.Printf("Stream error: %v", err)
-		// 向客户端发送 SSE 错误事件
-		fmt.Fprintf(ctx, "event: error\ndata: {\"message\": \"%s\"}\n\n", err.Error())
+		// 只有在不是客户端断开连接的情况下才发送错误事件
+		if err != context.Canceled && !strings.Contains(err.Error(), "context canceled") {
+			fmt.Fprintf(ctx, "event: error\ndata: {\"message\": \"%s\"}\n\n", err.Error())
+		}
 	}
 }
 
