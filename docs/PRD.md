@@ -41,12 +41,14 @@ OpenClaw 当前调用大模型时面临两难选择：
   - 提供路由决策理由（可配置是否返回）
   - 支持自定义复杂度阈值
 #### FR-002 动态模型选择（SSE 流式支持）
-- **描述**: 根据复杂度评分自动选择 Small 或 Big 模型执行，支持 SSE 流式返回
+- **描述**: 根据复杂度评分自动选择 Small 或 Big 模型执行，支持 SSE 流式返回。对外暴露单一模型名称 `my-model`，隐藏内部路由细节。
 - **验收标准**:
   - 评分 ≤ 阈值 → 路由至 Small 模型
   - 评分 > 阈值 → 路由至 Big 模型
   - 阈值可配置（默认 5）
   - **MVP 必须支持 SSE 流式响应**
+  - **对外统一暴露模型名称 `my-model`**
+  - **内部模型细节不暴露给客户端**
 #### FR-003 上下文透传
 - **描述**: OpenClaw 模式下，网关仅做透传，不额外管理上下文
 - **验收标准**:
@@ -227,11 +229,18 @@ complexity_rules:
 
 | Header | 说明 |
 |--------|------|
-| X-Force-Model | 强制指定模型（fast/small/big/default） |
+| X-Force-Model | 强制指定内部模型（fast/small/big/default），不暴露给最终用户 |
 | X-Return-Routing | 是否在响应中返回路由信息 |
 
+**模型名称规范**：
+- 客户端必须使用模型名称 `my-model` 发送请求
+- 网关内部根据路由策略选择实际的 Fast/Small/Big 模型
+- 响应中的 `model` 字段会被替换为 `my-model`，确保客户端只感知单一模型
+
 **响应格式适配**：
-- 对于不返回 `reasoning_content` 的模型（如 mimo-v2 系列），网关在响应中补全该字段（空值），确保 OpenClaw 兼容性
+- 对于返回 `reasoning_content` 的模型（如 DeepSeek），正确透传该字段
+- 对于不返回 `reasoning_content` 的模型，该字段被省略（omitempty）
+- 响应中的 `model` 字段统一为 `my-model`
 
 ---
 
@@ -273,9 +282,11 @@ complexity_rules:
 
 | 用例 | 步骤 | 预期结果 |
 |------|------|----------|
+| 模型名称统一 | 发送请求，model 字段为 `my-model` | 返回成功，响应 model 字段为 `my-model` |
+| 无效模型名 | 发送请求，model 字段为 `gpt-4` | 返回 400 错误 |
 | 简单查询路由 | Tools < 10，发送"你好" | 路由至 Small 模型 |
 | 复杂任务路由 | Tools > 50，多轮对话 | 路由至 Big 模型 |
-| SSE 流式 | 任意请求 | 返回 SSE 流，首包包含路由决策 |
+| SSE 流式 | 任意请求 | 返回 SSE 流，首包可选包含路由决策 |
 | Bypass 开关 | Header: X-Force-Model=big | 跳过 Fast 判断，直接路由至 Big |
 | 降级触发 | Small 模型超时/返回空 | 自动重试 Big 模型，返回结果 |
 | 配置热更新 | 修改 config.yaml | 配置自动生效，无需重启 |

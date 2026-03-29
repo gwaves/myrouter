@@ -74,7 +74,7 @@ type ModelConfig struct {
 
 // ModelParameters 模型专属参数
 type ModelParameters struct {
-    Temperature float64 `yaml:"temperature" json:"temperature"`
+    Temperature float64 `yaml:"temperature" json:"temperature"`  // -1 表示未设置，将使用默认值 0.7
     MaxTokens   int     `yaml:"max_tokens" json:"max_tokens"`
     TopP        float64 `yaml:"top_p,omitempty" json:"top_p,omitempty"`
 }
@@ -145,9 +145,10 @@ type ChatCompletionStreamChoice struct {
 
 // ChatMessageDelta 流式消息增量
 type ChatMessageDelta struct {
-    Role       string     `json:"role,omitempty"`
-    Content    string     `json:"content,omitempty"`
-    ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+    Role             string     `json:"role,omitempty"`
+    Content          string     `json:"content,omitempty"`
+    ReasoningContent string     `json:"reasoning_content,omitempty"`  // DeepSeek 等模型的推理内容
+    ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
 }
 
 // Usage Token 使用统计
@@ -181,8 +182,8 @@ type ToolCall struct {
 ### 2.3 路由决策模型
 
 ```go
-// RoutingDecision 路由决策结果（Phase 1 简化版）
-type RoutingDecision struct {
+// Decision 路由决策结果（Phase 1 简化版）
+type Decision struct {
     SelectedModel   string        `json:"selected_model"`   // "fast", "small", "big"
     TargetConfig    *ModelConfig  `json:"-"`                // 目标模型配置（内部使用）
     ComplexityScore int           `json:"complexity_score"` // Phase 1 固定返回 0
@@ -190,8 +191,8 @@ type RoutingDecision struct {
     Bypassed        bool          `json:"bypassed"`         // 是否 Bypass Fast 模型
 }
 
-// RouterContext 路由上下文
-type RouterContext struct {
+// Context 路由上下文
+type Context struct {
     RequestID       string
     ForceModel      string // 来自 Header X-Force-Model
     ReturnRouting   bool   // 来自 Header X-Return-Routing
@@ -207,9 +208,9 @@ type RouterContext struct {
 
 | 方法 | 路径 | 描述 |
 |------|------|------|
-| POST | `/v1/chat/completions` | 聊天补全（流式/非流式） |
+| POST | `/v1/chat/completions` | 聊天补全（流式/非流式），请求中 model 字段必须为 `my-model` |
 | GET  | `/health` | 健康检查 |
-| GET  | `/v1/models` | 模型列表（Phase 1 返回固定列表） |
+| GET  | `/v1/models` | 模型列表，只返回 `my-model` |
 
 ### 3.2 请求头规范
 
@@ -217,9 +218,14 @@ type RouterContext struct {
 |--------|------|------|------|
 | `Authorization` | string | 是 | Bearer Token，网关使用配置的 API Key |
 | `Content-Type` | string | 是 | `application/json` |
-| `X-Force-Model` | string | 否 | 强制指定模型：`fast`/`small`/`big`/`default` |
+| `X-Force-Model` | string | 否 | 强制指定模型（内部路由）：`fast`/`small`/`big`/`default` |
 | `X-Return-Routing` | string | 否 | 是否返回路由信息：`true`/`false` |
 | `Accept` | string | 否 | 流式请求需设置为 `text/event-stream` |
+
+**模型名称规范**：
+- 客户端请求中的 `model` 字段必须为 `my-model`
+- 网关内部根据路由策略将请求转发至 Fast/Small/Big 模型
+- 响应中的 `model` 字段会被替换为 `my-model`，隐藏内部模型细节
 
 ### 3.3 响应格式
 
@@ -235,10 +241,14 @@ type RouterContext struct {
 
 #### 3.3.2 路由信息扩展（当 X-Return-Routing: true 时）
 
-Phase 1 在非流式响应的 `choices[0].message.content` 前注入路由信息：
+Phase 1 在响应根级别注入路由信息：
 
 ```json
 {
+  "id": "chatcmpl-xxx",
+  "object": "chat.completion",
+  "model": "my-model",
+  "choices": [...],
   "routing_info": {
     "selected_model": "big",
     "complexity_score": 0,
@@ -246,6 +256,16 @@ Phase 1 在非流式响应的 `choices[0].message.content` 前注入路由信息
     "bypassed": true
   }
 }
+```
+
+流式响应中，路由信息通过 SSE event 发送：
+
+```
+event: routing_info
+data: {"selected_model":"big","complexity_score":0,"reason":"...","bypassed":true}
+
+data: {"id":"...","choices":[...]}
+```
 ```
 
 > **Phase 2 规划**：通过自定义字段 `routing_info` 注入，或使用单独 Header `X-Routing-Info`
@@ -285,16 +305,16 @@ Phase 1 在非流式响应的 `choices[0].message.content` 前注入路由信息
 │                      OpenClaw Agent                             │
 │                   (OpenAI-compatible Client)                    │
 └──────────────────────┬──────────────────────────────────────────┘
-                       │ POST /v1/chat/completions
+                       │ POST /v1/chat/completions (model: my-model)
                        │ Headers: Authorization, X-Force-Model, etc.
                        ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │                  Model Router Gateway (Phase 1)                 │
 │  ┌──────────────────────────────────────────────────────────┐  │
-│  │  HTTP Server (Gin)                                       │  │
+│  │  HTTP Server (fasthttp)                                  │  │
 │  │  - Request Validation                                    │  │
 │  │  - Header Parsing (X-Force-Model, X-Return-Routing)      │  │
-│  │  - Response Formatting                                   │  │
+│  │  - Response Formatting (model -> my-model)               │  │
 │  └──────────────────────┬───────────────────────────────────┘  │
 │                         ▼                                       │
 │  ┌──────────────────────────────────────────────────────────┐  │
@@ -302,14 +322,15 @@ Phase 1 在非流式响应的 `choices[0].message.content` 前注入路由信息
 │  │  1. Check Bypass Config/Header                           │  │
 │  │  2. Phase1: Skip complexity analysis                     │  │
 │  │  3. Select target model (small/big/fast)                 │  │
-│  │  4. Return RoutingDecision                               │  │
+│  │  4. Return Decision                                      │  │
 │  └──────────────────────┬───────────────────────────────────┘  │
 │                         ▼                                       │
 │  ┌──────────────────────────────────────────────────────────┐  │
 │  │  Proxy Handler                                           │  │
+│  │  - Deep copy request before modification                 │  │
 │  │  - Build upstream request                                │  │
-│  │  - Support SSE streaming                                 │  │
-│  │  - Transform response (reasoning_content)                │  │
+│  │  - Support SSE streaming with timeout protection         │  │
+│  │  - Transform response (replace model name)               │  │
 │  └──────────────────────┬───────────────────────────────────┘  │
 │                         ▼                                       │
 │  ┌──────────────────────────────────────────────────────────┐  │
@@ -317,6 +338,7 @@ Phase 1 在非流式响应的 `choices[0].message.content` 前注入路由信息
 │  │  - Load config.yaml                                      │  │
 │  │  - Parse model endpoints & API keys                      │  │
 │  │  - Environment variable substitution                     │  │
+│  │  - Temperature -1 means "use default"                    │  │
 │  └──────────────────────────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────────┘
                        │
@@ -347,42 +369,59 @@ Phase 1 在非流式响应的 `choices[0].message.content` 前注入路由信息
 ### 4.3 路由决策流程（Phase 1 简化版）
 
 ```go
-func MakeDecision(ctx RouterContext, config Config) RoutingDecision {
+func (r *Router) MakeDecision(ctx Context) (*Decision, error) {
     // 1. 检查 Header 强制路由
     if ctx.ForceModel != "" && ctx.ForceModel != "default" {
-        if model := getModelConfig(ctx.ForceModel, config); model != nil {
-            return RoutingDecision{
+        if modelCfg := r.config.GetModelConfig(ctx.ForceModel); modelCfg != nil {
+            return &Decision{
                 SelectedModel: ctx.ForceModel,
-                TargetConfig:  model,
+                TargetConfig:  modelCfg,
                 Reason:        fmt.Sprintf("Header X-Force-Model=%s", ctx.ForceModel),
                 Bypassed:      true,
-            }
+            }, nil
         }
+        return nil, fmt.Errorf("invalid X-Force-Model: %s", ctx.ForceModel)
     }
-    
+
     // 2. 检查 Config Bypass
-    if config.Router.BypassFastModel {
-        defaultModel := config.Router.DefaultModel
+    if r.config.Router.BypassFastModel {
+        defaultModel := r.config.Router.DefaultModel
         if defaultModel == "" {
             defaultModel = "big" // 保守策略
         }
-        return RoutingDecision{
+        modelCfg := r.config.GetModelConfig(defaultModel)
+        // ... 后备逻辑
+        return &Decision{
             SelectedModel: defaultModel,
-            TargetConfig:  getModelConfig(defaultModel, config),
+            TargetConfig:  modelCfg,
             Reason:        fmt.Sprintf("Config bypass_fast_model=true, route to %s", defaultModel),
             Bypassed:      true,
-        }
+        }, nil
     }
-    
+
     // 3. Phase 1: 默认路由到 Small（后续接入 Fast 模型分析）
-    // Phase 2: 此处调用 Fast 模型进行复杂度分析
-    return RoutingDecision{
-        SelectedModel: "small",
-        TargetConfig:  config.Models.Small,
+    modelCfg := r.config.GetModelConfig(ModelSmall) // 使用常量
+    if modelCfg == nil || modelCfg.APIBase == "" {
+        // 回退到 Big 模型
+        modelCfg = r.config.GetModelConfig(ModelBig)
+    }
+    return &Decision{
+        SelectedModel: ModelSmall,
+        TargetConfig:  modelCfg,
         Reason:        "Phase 1 default routing to small model",
         Bypassed:      false,
-    }
+    }, nil
 }
+```
+
+**模型名称常量**:
+```go
+const (
+    ModelFast  = "fast"
+    ModelSmall = "small"
+    ModelBig   = "big"
+)
+```
 ```
 
 ### 4.4 SSE 流式处理流程
@@ -422,18 +461,37 @@ func MakeDecision(ctx RouterContext, config Config) RoutingDecision {
 
 ### 4.5 响应转换流程
 
-Phase 1 需处理 `reasoning_content` 字段适配：
+Phase 1 处理 `model` 字段替换和 `reasoning_content` 字段适配：
 
 ```go
-func TransformResponse(upstreamResp []byte, targetModel string) []byte {
-    // 检查上游响应是否包含 reasoning_content
-    if !hasField(upstreamResp, "reasoning_content") {
-        // 为 OpenClaw 兼容性，注入空 reasoning_content
-        return injectEmptyReasoning(upstreamResp)
+// transformResponse 转换响应，替换 model 字段并可选注入路由信息
+func transformResponse(data []byte, decision *Decision, returnRouting bool) []byte {
+    var resp map[string]interface{}
+    if err := json.Unmarshal(data, &resp); err != nil {
+        return data // 解析失败，原样返回
     }
-    return upstreamResp
+
+    // 将 model 字段替换为 ExternalModelName，隐藏内部模型
+    resp["model"] = ExternalModelName // "my-model"
+
+    // 可选：注入路由信息
+    if returnRouting {
+        resp["routing_info"] = map[string]interface{}{
+            "selected_model":   decision.SelectedModel,
+            "complexity_score": decision.ComplexityScore,
+            "reason":           decision.Reason,
+            "bypassed":         decision.Bypassed,
+        }
+    }
+
+    result, _ := json.Marshal(resp)
+    return result
 }
 ```
+
+**响应头白名单**：
+- 仅复制以下响应头：`Content-Type`, `X-Request-ID`
+- 避免透传上游的敏感或内部头信息
 
 ---
 
@@ -526,15 +584,18 @@ func TryFallback(originalReq ChatCompletionRequest, failedModel string, config C
 2. **零拷贝流式传输**
    - 使用 `io.CopyBuffer` 减少内存分配
    - 直接透传 SSE chunks，不做解析
+   - 流式请求有 5 分钟超时保护，防止无限挂起
 
-3. **配置缓存**
+3. **请求深拷贝**
+   - ProxyRequest 中深拷贝请求对象，避免修改原始请求
+   - `reqCopy := *req` 后再修改 `reqCopy.Model`
+
+4. **配置缓存**
    - 启动时加载配置到内存
-   - 支持热重载（SIGHUP 信号）
+   - 包级正则表达式变量，避免重复编译
 
-4. **Goroutine 池**
-   ```go
-   var workerPool = make(chan struct{}, 1000) // 限制并发数
-   ```
+5. **Goroutine 控制**
+   - HTTP 客户端使用连接池而非每个请求新建连接
 
 ---
 
@@ -545,30 +606,42 @@ func TryFallback(originalReq ChatCompletionRequest, failedModel string, config C
 | 测试模块 | 测试场景 | 预期结果 |
 |----------|----------|----------|
 | Config Parser | 有效 YAML | 正确解析配置 |
-| Config Parser | 缺失必需字段 | 返回错误 |
+| Config Parser | Temperature = -1 | 使用默认值 0.7 |
 | Config Parser | 环境变量替换 | `${API_KEY}` 被替换 |
 | Router | Bypass Header | 路由到指定模型 |
 | Router | Bypass Config | 路由到默认模型 |
 | Router | 无效 Force-Model | 返回 400 错误 |
-| Proxy | 非流式请求 | 返回完整响应 |
-| Proxy | 流式请求 | 返回 SSE 流 |
-| Proxy | reasoning_content | 正确注入/透传 |
+| Router | 模型名称常量 | 使用 `ModelFast`/`ModelSmall`/`ModelBig` |
+| Proxy | 非流式请求 | 返回完整响应，model 字段为 `my-model` |
+| Proxy | 流式请求 | 返回 SSE 流，5 分钟超时保护 |
+| Proxy | 请求深拷贝 | 不修改原始请求对象 |
+| Proxy | reasoning_content | 正确透传，空值省略 |
+| Server | 模型列表 | 只返回 `my-model` |
+| Server | 无效 model 字段 | 返回 400 错误（只接受 `my-model`） |
 | Health | GET /health | 返回 healthy |
 
 ### 7.2 集成测试
 
 ```bash
-# 测试 Bypass Header
+# 测试模型列表（只返回 my-model）
+curl http://localhost:8080/v1/models
+
+# 测试 Bypass Header（使用 my-model）
 curl -X POST http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "X-Force-Model: big" \
-  -d '{"model": "any", "messages": [{"role": "user", "content": "hello"}]}'
+  -d '{"model": "my-model", "messages": [{"role": "user", "content": "hello"}]}'
+
+# 测试无效 model 字段（返回错误）
+curl -X POST http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model": "gpt-4", "messages": [{"role": "user", "content": "hello"}]}'
 
 # 测试 SSE 流式
 curl -X POST http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Accept: text/event-stream" \
-  -d '{"model": "any", "messages": [{"role": "user", "content": "hello"}], "stream": true}'
+  -d '{"model": "my-model", "messages": [{"role": "user", "content": "hello"}], "stream": true}'
 
 # 测试健康检查
 curl http://localhost:8080/health
@@ -625,27 +698,25 @@ models:
 myrouter/
 ├── cmd/
 │   └── gateway/
-│       └── main.go           # 入口
+│       └── main.go              # 入口
 ├── internal/
 │   ├── config/
-│   │   ├── config.go         # 配置解析
+│   │   ├── config.go            # 配置解析（支持 Temperature = -1 表示默认）
 │   │   └── config_test.go
 │   ├── router/
-│   │   ├── router.go         # 路由决策
+│   │   ├── router.go            # 路由决策（含模型名称常量）
 │   │   └── router_test.go
 │   ├── proxy/
-│   │   ├── proxy.go          # HTTP 代理
-│   │   ├── sse.go            # SSE 流式处理
+│   │   ├── proxy.go             # HTTP 代理（流式请求 5 分钟超时保护）
+│   │   ├── sse.go               # SSE 流式处理
 │   │   └── proxy_test.go
 │   └── server/
-│       ├── server.go         # HTTP Server
-│       ├── handlers.go       # 请求处理
-│       └── middleware.go     # 中间件
+│       └── server.go            # HTTP Server (fasthttp)
 ├── pkg/
 │   └── models/
-│       ├── request.go        # 请求结构
-│       └── response.go       # 响应结构
-├── config.yaml               # 配置文件
+│       ├── request.go           # 请求结构
+│       └── response.go          # 响应结构（含 reasoning_content）
+├── config.yaml                  # 配置文件
 ├── go.mod
 ├── go.sum
 ├── Makefile
@@ -666,6 +737,6 @@ myrouter/
 
 ---
 
-**文档版本**: v1.0-Phase1  
-**最后更新**: 2024-03-29  
+**文档版本**: v1.1-Phase1
+**最后更新**: 2026-03-29
 **作者**: Architect 🏗️
