@@ -11,24 +11,23 @@
 package server
 
 import (
+	"bufio"         // 缓冲读写（用于流式传输）
 	"bytes"         // 字节缓冲区
 	"context"       // 上下文
 	"encoding/json" // JSON 处理
-	"errors"        // 错误处理
 	"fmt"           // 格式化
 	"io"            // IO 操作
 	"net/http"      // HTTP 相关常量
-	"strings"       // 字符串处理
 	"time"          // 时间
 
 	"github.com/valyala/fasthttp" // 高性能 HTTP 框架
 
-	"myrouter/internal/config" // 配置
-	"myrouter/internal/logger" // 日志模块
+	"myrouter/internal/config"  // 配置
+	"myrouter/internal/logger"  // 日志模块
 	"myrouter/internal/metrics" // 指标模块
-	"myrouter/internal/proxy"  // 代理客户端
-	"myrouter/internal/router" // 路由器
-	"myrouter/pkg/models"      // 数据模型
+	"myrouter/internal/proxy"   // 代理客户端
+	"myrouter/internal/router"  // 路由器
+	"myrouter/pkg/models"       // 数据模型
 )
 
 // ExternalModelName 对外暴露的模型名称
@@ -219,8 +218,9 @@ func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
 			"Failed to connect to model: "+err.Error(), "")
 		return
 	}
-	// 确保关闭响应体
-	defer resp.Body.Close()
+	// 注意：对于 stream 请求，resp.Body 由 handleStreamResponse 内部关闭
+	// 对于非 stream 请求，在各个 handler 中关闭
+	logger.Info("[Request %s] ProxyRequest succeeded, status: %d, content-length: %d", requestID, resp.StatusCode, resp.ContentLength)
 
 	duration := time.Since(startTime).Milliseconds()
 
@@ -228,7 +228,9 @@ func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
 	if s.collector != nil {
 		inputTokens := 0
 		outputTokens := 0
-		if resp.StatusCode == http.StatusOK {
+		// 对于非流式响应，尝试读取token数
+		// 流式响应的token数在stream结束时通过其他方式收集
+		if !req.Stream && resp.StatusCode == http.StatusOK {
 			// 尝试从响应中读取token数
 			var respBody map[string]interface{}
 			if body, err := io.ReadAll(resp.Body); err == nil {
@@ -292,11 +294,20 @@ func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
 
 // handleStreamResponse 处理流式响应（SSE）
 //
-// 设置 SSE 响应头，使用 SSEStreamer 处理流数据。
+// 使用 SetBodyStreamWriter 实现真正的流式传输。
 // 如果请求了路由信息，会在首包中注入。
 // 注意：响应中的 model 字段会被替换为 ExternalModelName。
 func (s *Server) handleStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Response,
 	decision *router.Decision, returnRouting bool, requestID string, startTime time.Time) {
+
+	// 检查上游响应状态码
+	if resp.StatusCode != http.StatusOK {
+		logger.Error("[Request %s] Upstream returned non-200 status: %d", requestID, resp.StatusCode)
+		ctx.SetStatusCode(fasthttp.StatusOK) // SSE 仍然返回 200
+		ctx.SetContentType("text/event-stream; charset=utf-8")
+		fmt.Fprintf(ctx, "event: error\ndata: {\"message\": \"upstream returned status %d\"}\n\n", resp.StatusCode)
+		return
+	}
 
 	// ========== 设置 SSE 响应头 ==========
 	ctx.SetContentType("text/event-stream; charset=utf-8")
@@ -304,32 +315,89 @@ func (s *Server) handleStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Respo
 	ctx.Response.Header.Set("Connection", "keep-alive")
 	ctx.SetStatusCode(fasthttp.StatusOK)
 
-	// ========== 注入路由信息（可选）==========
-	if returnRouting {
-		routingInfo := models.RoutingInfo{
-			SelectedModel:   decision.SelectedModel,
-			ComplexityScore: decision.ComplexityScore,
-			Reason:          decision.Reason,
-			Bypassed:        decision.Bypassed,
-		}
-		infoData, _ := json.Marshal(routingInfo)
-		// 使用 event: routing_info 格式发送
-		fmt.Fprintf(ctx, "event: routing_info\ndata: %s\n\n", infoData)
-	}
+	// 注意：不要在 handler 中关闭 resp.Body，让 stream writer 关闭它
+	// ========== 使用 BodyStreamWriter 进行流式传输 ==========
+	ctx.SetBodyStreamWriter(func(w *bufio.Writer) {
+		// 确保在 stream writer 完成时关闭 resp.Body
+		defer resp.Body.Close()
 
-	// ========== 流式传输（替换 model 字段）==========
-	streamer := proxy.NewSSEStreamer(resp.Body, ctx.Response.BodyWriter(), ExternalModelName)
-	if err := streamer.Stream(); err != nil {
-		logger.Error("Stream error: %v", err)
-		// 只有在不是客户端断开连接的情况下才发送错误事件
-		if !errors.Is(err, context.Canceled) && !strings.Contains(err.Error(), "context canceled") {
-			fmt.Fprintf(ctx, "event: error\ndata: {\"message\": \"%s\"}\n\n", err.Error())
+		// 注入路由信息（可选）
+		if returnRouting {
+			routingInfo := models.RoutingInfo{
+				SelectedModel:   decision.SelectedModel,
+				ComplexityScore: decision.ComplexityScore,
+				Reason:          decision.Reason,
+				Bypassed:        decision.Bypassed,
+			}
+			infoData, _ := json.Marshal(routingInfo)
+			fmt.Fprintf(w, "event: routing_info\ndata: %s\n\n", infoData)
+			w.Flush()
 		}
-	}
 
-	// 记录网关到客户端的响应日志
-	duration := time.Since(startTime).Milliseconds()
-	logger.LogResponse(requestID, "gateway_to_client", fasthttp.StatusOK, map[string]interface{}{"stream": true}, duration)
+		// 直接转发 SSE 流
+		reader := bufio.NewReader(resp.Body)
+		writer := bufio.NewWriter(w)
+		
+		for {
+			line, err := reader.ReadBytes('\n')
+			if err != nil {
+				if err == io.EOF {
+					// 流结束，发送 [DONE]
+					writer.WriteString("data: [DONE]\n\n")
+					writer.Flush()
+					break
+				}
+				// 连接关闭，静默处理
+				logger.Error("Stream read error: %v", err)
+				break
+			}
+			
+			// 替换 model 字段
+			trimmed := bytes.TrimRight(line, "\r\n")
+			if bytes.HasPrefix(trimmed, []byte("data:")) {
+				content := bytes.TrimSpace(trimmed[5:])
+				if !bytes.Equal(content, []byte("[DONE]")) {
+					// 替换 model 字段
+					line = bytes.Replace(line, []byte(`"model":""`), []byte(`"model":"`+ExternalModelName+`"`), -1)
+					line = bytes.Replace(line, []byte(`"model": ""`), []byte(`"model": "`+ExternalModelName+`"`), -1)
+				}
+			}
+			
+			writer.Write(line)
+			writer.Flush()
+			w.Flush()
+		}
+
+		// 记录网关到客户端的响应日志
+		duration := time.Since(startTime).Milliseconds()
+		logger.LogResponse(requestID, "gateway_to_client", fasthttp.StatusOK, map[string]interface{}{"stream": true}, duration)
+	})
+}
+
+// streamWriter 包装 bufio.Writer 为 http.ResponseWriter
+type streamWriter struct {
+	writer *bufio.Writer
+	header http.Header
+}
+
+func (w *streamWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *streamWriter) Write(p []byte) (int, error) {
+	return w.writer.Write(p)
+}
+
+func (w *streamWriter) WriteHeader(statusCode int) {
+	// 忽略，头已经在 SetBodyStreamWriter 外设置
+}
+
+// Flush 实现 http.Flusher 接口
+func (w *streamWriter) Flush() {
+	w.writer.Flush()
 }
 
 // handleNonStreamResponse 处理非流式响应
@@ -339,6 +407,9 @@ func (s *Server) handleStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Respo
 // 注意：响应中的 model 字段会被替换为 ExternalModelName，隐藏内部模型。
 func (s *Server) handleNonStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Response,
 	decision *router.Decision, returnRouting bool, requestID string, startTime time.Time) {
+
+	// 确保关闭响应体
+	defer resp.Body.Close()
 
 	// ========== 读取响应体 ==========
 	body, err := io.ReadAll(resp.Body)
@@ -559,6 +630,9 @@ func (s *Server) convertToStreamFormat(resp map[string]interface{}, decision *ro
 // 包装成 SSE 格式以保持协议一致性，避免客户端解析错误。
 func (s *Server) handleForcedNonStreamAsSSE(ctx *fasthttp.RequestCtx, resp *http.Response,
 	decision *router.Decision, returnRouting bool, requestID string, startTime time.Time) {
+
+	// 确保关闭响应体
+	defer resp.Body.Close()
 
 	// ========== 读取响应体 ==========
 	body, err := io.ReadAll(resp.Body)

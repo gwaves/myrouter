@@ -13,6 +13,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -45,53 +46,88 @@ func NewStreamForwarder(externalModelName string) *StreamForwarder {
 // 返回:
 //   - error: 只有在非客户端断开情况下才返回错误
 func (f *StreamForwarder) Forward(ctx context.Context, src io.Reader, dst http.ResponseWriter) error {
-	// 创建 scanner，设置大 buffer 避免长行被截断
-	scanner := bufio.NewScanner(src)
-	scanner.Buffer(make([]byte, 4096), 1024*1024) // 初始4KB，最大1MB
-	
-	// 获取 flusher，确保能及时推送数据
-	flusher, ok := dst.(http.Flusher)
-	if !ok {
-		return ErrStreamingNotSupported
-	}
+	// 创建缓冲 reader 和 writer
+	reader := bufio.NewReader(src)
+	writer := bufio.NewWriter(dst)
 	
 	// 用于替换 model 字段的缓存
 	oldModelBytes := []byte(`"model":`)
 	
-	for scanner.Scan() {
+	// 逐行读取并转发
+	for {
 		// 检测客户端是否断开
 		select {
 		case <-ctx.Done():
 			return nil // 客户端断开，正常结束
 		default:
 		}
-		
-		line := scanner.Bytes()
-		
-		// 处理当前行
-		if err := f.processLine(dst, flusher, line, oldModelBytes); err != nil {
+
+		// 读取一行
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			if err == io.EOF {
+				// 确保发送 [DONE]
+				if !f.doneSent {
+					writer.WriteString("data: [DONE]\n\n")
+					writer.Flush()
+				}
+				return nil
+			}
+			// 如果已经发送了 [DONE]，忽略错误
+			if f.doneSent {
+				return nil
+			}
+			// 检查是否是连接关闭错误
+			if isClientDisconnected(err) {
+				return nil
+			}
+			// 记录详细错误信息
+			fmt.Fprintf(writer, "event: error\ndata: {\"message\": \"read error: %s\"}\n\n", err.Error())
+			writer.Flush()
 			return err
 		}
-	}
-	
-	// 检查 scanner 错误
-	if err := scanner.Err(); err != nil {
-		// 如果已经发送了 [DONE]，忽略错误
-		if f.doneSent {
-			return nil
+
+		// 处理当前行
+		if err := f.processLineBytes(writer, line, oldModelBytes); err != nil {
+			return err
 		}
-		// 检查是否是客户端断开
-		if isClientDisconnected(err) {
-			return nil
-		}
-		return err
+		writer.Flush()
 	}
+}
+
+// processLineBytes 处理单行数据（使用 bufio.Writer）
+func (f *StreamForwarder) processLineBytes(w *bufio.Writer, line []byte, oldModelBytes []byte) error {
+	// 移除行尾换行符用于检查
+	trimmed := bytes.TrimRight(line, "\r\n")
 	
-	// 确保发送 [DONE]
-	if !f.doneSent {
-		dst.Write([]byte("data: [DONE]\n\n"))
-		flusher.Flush()
+	// 空行：直接转发（表示 SSE 事件结束）
+	if len(trimmed) == 0 {
+		w.WriteByte('\n')
+		return nil
 	}
+
+	// 检查是否是 data: 行
+	if !bytes.HasPrefix(trimmed, []byte("data:")) {
+		// 非数据行，直接转发
+		w.Write(line)
+		return nil
+	}
+
+	// 提取 data: 后的内容
+	content := bytes.TrimSpace(trimmed[5:])
+
+	// 检查是否是 [DONE]
+	if bytes.Equal(content, []byte("[DONE]")) {
+		f.doneSent = true
+		w.Write(trimmed)
+		w.WriteString("\n\n")
+		return nil
+	}
+
+	// 替换 model 字段
+	transformed := f.replaceModelField(trimmed, oldModelBytes)
+	w.Write(transformed)
+	w.WriteByte('\n')
 	
 	return nil
 }
@@ -186,7 +222,8 @@ func isClientDisconnected(err error) bool {
 	return strings.Contains(errStr, "broken pipe") ||
 		strings.Contains(errStr, "connection reset by peer") ||
 		strings.Contains(errStr, "client disconnected") ||
-		strings.Contains(errStr, "context canceled")
+		strings.Contains(errStr, "context canceled") ||
+		strings.Contains(errStr, "use of closed network connection")
 }
 
 // ErrStreamingNotSupported 返回当 ResponseWriter 不支持 http.Flusher 时
@@ -276,4 +313,12 @@ func (w *responseWriterWrapper) Write(p []byte) (int, error) {
 
 func (w *responseWriterWrapper) WriteHeader(statusCode int) {
 	// 忽略
+}
+
+// Flush 实现 http.Flusher 接口，确保 SSE 流能及时推送
+func (w *responseWriterWrapper) Flush() {
+	// 如果 writer 实现了 Flusher，调用它
+	if flusher, ok := w.writer.(http.Flusher); ok {
+		flusher.Flush()
+	}
 }

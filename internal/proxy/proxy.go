@@ -54,6 +54,10 @@ func NewClient() *Client {
 				MaxIdleConns:        100,              // 全局最大空闲连接
 				MaxIdleConnsPerHost: 100,              // 每个主机的最大空闲连接
 				IdleConnTimeout:     90 * time.Second, // 空闲连接超时时间
+				// 禁用压缩，避免 SSE 流被缓冲
+				DisableCompression: true,
+				// 禁用 keep-alive，为每个请求创建新连接（用于排查问题）
+				DisableKeepAlives: true,
 			},
 		},
 	}
@@ -116,17 +120,13 @@ func (c *Client) ProxyRequest(req *models.ChatCompletionRequest, modelCfg *confi
 
 	// ========== 步骤 7: 设置超时 ==========
 	// 非流式请求：使用配置中的超时时间
-	// 流式请求：使用 StreamRequestTimeout（5分钟）防止无限挂起
-	var timeout time.Duration
-	if stream {
-		timeout = StreamRequestTimeout
-	} else {
-		timeout = time.Duration(modelCfg.GetTimeoutDuration()) * time.Millisecond
+	// 流式请求：不设置超时，由调用者控制（stream writer 内部处理）
+	if !stream {
+		timeout := time.Duration(modelCfg.GetTimeoutDuration()) * time.Millisecond
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		httpReq = httpReq.WithContext(ctx)
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	httpReq = httpReq.WithContext(ctx)
 
 	// ========== 步骤 8: 发送请求 ==========
 	resp, err := c.httpClient.Do(httpReq)
