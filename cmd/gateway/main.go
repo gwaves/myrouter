@@ -26,7 +26,9 @@ import (
 	"github.com/valyala/fasthttp" // 高性能 HTTP 服务器库
 
 	"myrouter/internal/config" // 配置管理模块
+	"myrouter/internal/dashboard" // Dashboard模块
 	"myrouter/internal/logger" // 日志模块
+	"myrouter/internal/metrics" // 指标模块
 	"myrouter/internal/server" // HTTP 服务器模块
 )
 
@@ -90,9 +92,28 @@ func main() {
 		cfg.Models.Fast.Name, cfg.Models.Small.Name, cfg.Models.Big.Name)
 
 	// ========== 阶段 2: 创建服务器 ==========
+	// 创建指标存储和采集器
+	var metricsStore *metrics.Store
+	var collector *metrics.Collector
+	if cfg.Observability.Enabled {
+		metricsStore = metrics.NewStore(cfg.Observability.MaxRequests)
+		collector = metrics.NewCollector(metricsStore)
+	}
+
 	// 使用加载的配置创建服务器实例
-	// 服务器内部会初始化路由器和代理客户端
-	srv := server.New(cfg)
+	srv := server.New(cfg, collector)
+
+	// ========== 阶段 2.5: 启动 Dashboard ==========
+	var dashboardSrv *dashboard.Server
+	if cfg.Observability.Enabled && metricsStore != nil {
+		dashboardSrv = dashboard.NewServer(metricsStore, cfg.Observability.DashboardAddr)
+		go func() {
+			logger.Info("Starting Dashboard on %s", cfg.Observability.DashboardAddr)
+			if err := dashboardSrv.Start(); err != nil {
+				logger.Error("Dashboard error: %v", err)
+			}
+		}()
+	}
 
 	// ========== 阶段 3: 配置 HTTP 服务器 ==========
 	// 使用 fasthttp 创建高性能 HTTP 服务器

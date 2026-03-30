@@ -73,6 +73,16 @@ OpenClaw 当前调用大模型时面临两难选择：
   - 配置文件支持 `bypass_fast_model: true/false`
   - Header 支持 `X-Force-Model: fast/small/big/default`
   - Bypass 时默认路由至 Big 模型（保守策略）
+
+#### FR-007 可观测性 Dashboard
+- **描述**: 提供轻量级 Web Dashboard，实时展示模型路由的运行指标
+- **验收标准**:
+  - 提供实时 QPS、延迟、错误率指标
+  - 展示 Big/Small 模型路由分布
+  - 支持最近请求列表查询
+  - 展示 P50/P90/P99 延迟分位值
+  - 零外部依赖，嵌入式部署
+  - 支持 1h/6h/24h 时间范围查看历史趋势
 ### 3.2 配置示例
 ```yaml
 # config.yaml
@@ -151,6 +161,14 @@ complexity_rules:
 # final_score = max(dim_scores) * 0.6 + avg(dim_scores) * 0.4
 # 确保复杂场景不会被低估
 
+# 可观测性 Dashboard 配置
+observability:
+  enabled: true                   # 启用可观测性
+  dashboard_addr: ":8081"        # Dashboard 监听地址
+  retention: "1h"                 # 原始数据保留时长
+  max_requests: 1000              # 内存保留请求数
+  snapshot_interval: "5s"         # 快照更新间隔
+  default_timerange: "1h"         # 默认时间范围
 ```
 
 ---
@@ -313,8 +331,9 @@ complexity_rules:
 | 阶段 | 任务 | 工期 | 交付物 |
 |------|------|------|--------|
 | Phase 1 | 基础框架 + Bypass 开关 + SSE 透传 | 5 天 | 可运行的网关原型 |
-| Phase 2 | Fast 模型集成 + 规则路由（Tools/轮数/长度） | 5 天 | 完整功能版本 |
-| Phase 3 | 降级机制 + 配置管理 + 可观测性 | 4 天 | 可配置的正式版本 |
+| Phase 2 | 智能路由 + 复杂度分析 | 5 天 | 完整智能路由功能 |
+| Phase 3 | 降级机制 + 配置管理 | 3 天 | 生产就绪版本 |
+| Phase 4 | 可观测性 Dashboard | 3 天 | 带监控面板的完整版本 |
 
 **总工期：约 2 周**
 

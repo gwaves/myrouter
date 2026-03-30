@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MyRouter Dashboard</title>
+    <script src="https://cdn.jsdelivr.net/npm/echarts@5.4.3/dist/echarts.min.js"></script>
+    <link rel="stylesheet" href="/static/css/dashboard.css">
+</head>
+<body>
+    <header class="header">
+        <h1>🔀 MyRouter Dashboard</h1>
+        <div class="status">
+            <span class="indicator"></span>
+            <span id="status-text">运行正常</span>
+            <span class="version">v0.2.0</span>
+        </div>
+    </header>
+    
+    <div class="container">
+        <!-- 实时概览卡片 -->
+        <div class="snapshot-cards">
+            <div class="card primary">
+                <div class="value" id="qps">--</div>
+                <div class="label">QPS</div>
+                <div class="trend up" id="qps-trend">--</div>
+            </div>
+            <div class="card">
+                <div class="value" id="avg-latency">--</div>
+                <div class="label">平均延迟</div>
+                <div class="unit">ms</div>
+            </div>
+            <div class="card">
+                <div class="value" id="p99-latency">--</div>
+                <div class="label">P99延迟</div>
+                <div class="unit">ms</div>
+            </div>
+            <div class="card warning">
+                <div class="value" id="error-rate">--</div>
+                <div class="label">错误率</div>
+                <div class="unit">%</div>
+            </div>
+            <div class="card info">
+                <div class="value" id="big-ratio">--</div>
+                <div class="label">Big模型占比</div>
+                <div class="unit">%</div>
+            </div>
+            <div class="card success">
+                <div class="value" id="total-req">--</div>
+                <div class="label">总请求数</div>
+            </div>
+        </div>
+        
+        <!-- 图表区 -->
+        <div class="charts-grid">
+            <div class="chart-container large">
+                <h3>📈 QPS 趋势</h3>
+                <div id="qps-chart" style="height: 250px;"></div>
+            </div>
+            
+            <div class="chart-container">
+                <h3>🥧 路由分布</h3>
+                <div id="routing-pie" style="height: 250px;"></div>
+            </div>
+            
+            <div class="chart-container large">
+                <h3>⏱️ 延迟分布</h3>
+                <div id="latency-chart" style="height: 250px;"></div>
+            </div>
+            
+            <div class="chart-container">
+                <h3>🤖 模型延迟对比</h3>
+                <div id="model-compare" style="height: 250px;"></div>
+            </div>
+        </div>
+        
+        <!-- 实时请求流 -->
+        <div class="request-stream">
+            <h3>
+                🔄 实时请求
+                <span class="live-indicator"></span>
+                <span class="subtitle">最近 20 条</span>
+            </h3>
+            <table class="request-table">
+                <thead>
+                    <tr>
+                        <th>时间</th>
+                        <th>模型</th>
+                        <th>复杂度</th>
+                        <th>延迟</th>
+                        <th>TTFB</th>
+                        <th>Token</th>
+                        <th>状态</th>
+                    </tr>
+                </thead>
+                <tbody id="request-list">
+                    <!-- 动态填充 -->
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <script src="/static/js/api.js"></script>
+    <script src="/static/js/charts.js"></script>
+    <script src="/static/js/app.js"></script>
+</body>
+</html>

@@ -11,6 +11,7 @@
 package server
 
 import (
+	"bytes"         // 字节缓冲区
 	"context"       // 上下文
 	"encoding/json" // JSON 处理
 	"errors"        // 错误处理
@@ -24,6 +25,7 @@ import (
 
 	"myrouter/internal/config" // 配置
 	"myrouter/internal/logger" // 日志模块
+	"myrouter/internal/metrics" // 指标模块
 	"myrouter/internal/proxy"  // 代理客户端
 	"myrouter/internal/router" // 路由器
 	"myrouter/pkg/models"      // 数据模型
@@ -46,21 +48,26 @@ type Server struct {
 
 	// version 服务器版本号
 	version string
+
+	// collector 指标采集器
+	collector *metrics.Collector
 }
 
 // New 创建新的服务器实例
 //
 // 参数:
 //   - cfg: 全局配置对象
+//   - collector: 指标采集器（可为nil，表示不采集）
 //
 // 返回:
 //   - *Server: 初始化好的服务器实例
-func New(cfg *config.Config) *Server {
+func New(cfg *config.Config, collector *metrics.Collector) *Server {
 	return &Server{
 		config:      cfg,
 		router:      router.New(cfg),
 		proxyClient: proxy.NewClient(),
 		version:     "v0.1.0-phase1",
+		collector:   collector,
 	}
 }
 
@@ -216,6 +223,54 @@ func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
 	defer resp.Body.Close()
 
 	duration := time.Since(startTime).Milliseconds()
+
+	// 记录指标
+	if s.collector != nil {
+		inputTokens := 0
+		outputTokens := 0
+		if resp.StatusCode == http.StatusOK {
+			// 尝试从响应中读取token数
+			var respBody map[string]interface{}
+			if body, err := io.ReadAll(resp.Body); err == nil {
+				json.Unmarshal(body, &respBody)
+				if usage, ok := respBody["usage"].(map[string]interface{}); ok {
+					if p, ok := usage["prompt_tokens"].(float64); ok {
+						inputTokens = int(p)
+					}
+					if c, ok := usage["completion_tokens"].(float64); ok {
+						outputTokens = int(c)
+					}
+				}
+				// 重置Body以便后续读取
+				resp.Body = io.NopCloser(bytes.NewReader(body))
+			}
+		}
+
+		s.collector.RecordRequest(context.Background(), &metrics.RecordRequestInput{
+			ModelType:     decision.SelectedModel,
+			TargetModel:   decision.TargetConfig.Name,
+			Complexity:    decision.ComplexityScore,
+			Duration:      time.Duration(duration) * time.Millisecond,
+			TTFB:          0, // TTFB需要更精细的测量
+			InputTokens:   inputTokens,
+			OutputTokens:  outputTokens,
+			IsStream:      req.Stream,
+			IsToolCall:    len(req.Tools) > 0,
+			ToolCount:     len(req.Tools),
+			MessageLength: func() int {
+				if len(req.Messages) > 0 {
+					if content, ok := req.Messages[len(req.Messages)-1].Content.(string); ok {
+						return len(content)
+					}
+				}
+				return 0
+			}(),
+			StatusCode:    resp.StatusCode,
+			Error:         "",
+			ClientIP:      ctx.RemoteIP().String(),
+			UserAgent:     string(ctx.UserAgent()),
+		})
+	}
 
 	// 记录模型到网关的响应日志（流式响应标记，非流式在 handleNonStreamResponse 中补充）
 	if req.Stream {

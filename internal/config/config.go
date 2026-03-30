@@ -37,6 +37,8 @@ type Config struct {
 	Models ModelsConfig `yaml:"models" json:"models"`
 	// Logging 日志配置
 	Logging LoggingConfig `yaml:"logging" json:"logging"`
+	// Observability 可观测性配置
+	Observability ObservabilityConfig `yaml:"observability" json:"observability"`
 }
 
 // RouterConfig 路由配置
@@ -157,6 +159,20 @@ type ContentLogConfig struct {
 	// Filename 内容日志文件名
 	// 默认: "content.log"
 	Filename string `yaml:"filename" json:"filename"`
+}
+
+// ObservabilityConfig 可观测性配置
+type ObservabilityConfig struct {
+	// Enabled 是否启用可观测性
+	Enabled bool `yaml:"enabled" json:"enabled"`
+	// DashboardAddr Dashboard监听地址
+	DashboardAddr string `yaml:"dashboard_addr" json:"dashboard_addr"`
+	// Retention 原始数据保留时长
+	Retention string `yaml:"retention" json:"retention"`
+	// MaxRequests 内存保留请求数
+	MaxRequests int `yaml:"max_requests" json:"max_requests"`
+	// SnapshotInterval 快照更新间隔
+	SnapshotInterval string `yaml:"snapshot_interval" json:"snapshot_interval"`
 }
 
 // ========== 配置加载函数 ==========
@@ -309,6 +325,17 @@ func (c *Config) SetDefaults() {
 	}
 	if c.Models.Big.Parameters.Temperature == -1 {
 		c.Models.Big.Parameters.Temperature = 0.7
+	}
+
+	// 可观测性配置默认值
+	if !c.Observability.Enabled {
+		c.Observability.Enabled = true
+	}
+	if c.Observability.DashboardAddr == "" {
+		c.Observability.DashboardAddr = ":8081"
+	}
+	if c.Observability.MaxRequests == 0 {
+		c.Observability.MaxRequests = 1000
 	}
 
 	// 日志配置默认值
