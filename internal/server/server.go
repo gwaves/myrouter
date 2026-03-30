@@ -166,6 +166,15 @@ func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	// ========== 步骤 2.5: 强制非流式策略 ==========
+	// 当请求包含 tools 时，强制使用非流式模式以确保完整的 tool_calls 返回
+	// 原因：OpenClaw 的流式解析器无法正确处理 tool_calls 的 delta 分片拼接
+	originalStream := req.Stream
+	if len(req.Tools) > 0 && req.Stream {
+		logger.Info("[Request %s] Force disabling stream mode due to tool_calls presence", requestID)
+		req.Stream = false
+	}
+
 	// ========== 步骤 3: 构建路由上下文 ==========
 	routerCtx := router.Context{
 		// 使用 fasthttp 请求 ID 作为追踪标识
@@ -208,14 +217,21 @@ func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
 
 	duration := time.Since(startTime).Milliseconds()
 
-	// 记录模型到网关的响应日志
-	logger.LogResponse(requestID, "model_to_gateway", resp.StatusCode, nil, duration)
+	// 记录模型到网关的响应日志（流式响应标记，非流式在 handleNonStreamResponse 中补充）
+	if req.Stream {
+		logger.LogResponse(requestID, "model_to_gateway", resp.StatusCode, map[string]interface{}{"stream": true}, duration)
+	}
 
 	// ========== 步骤 6: 处理响应 ==========
 	if req.Stream {
 		s.handleStreamResponse(ctx, resp, decision, routerCtx.ReturnRouting, requestID, startTime)
 	} else {
-		s.handleNonStreamResponse(ctx, resp, decision, routerCtx.ReturnRouting, requestID, startTime)
+		// 如果原始请求是流式但被强制改为非流式（tools 场景），需要将 JSON 包装为 SSE 格式
+		if originalStream {
+			s.handleForcedNonStreamAsSSE(ctx, resp, decision, routerCtx.ReturnRouting, requestID, startTime)
+		} else {
+			s.handleNonStreamResponse(ctx, resp, decision, routerCtx.ReturnRouting, requestID, startTime)
+		}
 	}
 }
 
@@ -277,6 +293,16 @@ func (s *Server) handleNonStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Re
 		return
 	}
 
+	duration := time.Since(startTime).Milliseconds()
+
+	// ========== 记录模型到网关的响应日志（补充 body）==========
+	var rawRespBody map[string]interface{}
+	if err := json.Unmarshal(body, &rawRespBody); err == nil {
+		logger.LogResponse(requestID, "model_to_gateway", resp.StatusCode, rawRespBody, duration)
+	} else {
+		logger.LogResponse(requestID, "model_to_gateway", resp.StatusCode, map[string]interface{}{"raw": string(body)}, duration)
+	}
+
 	// ========== 转换响应（替换 model 字段）==========
 	transformed := s.transformResponse(body, decision, returnRouting)
 
@@ -295,7 +321,7 @@ func (s *Server) handleNonStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Re
 	ctx.Write(transformed)
 
 	// 记录网关到客户端的响应日志
-	duration := time.Since(startTime).Milliseconds()
+	duration = time.Since(startTime).Milliseconds()
 	var respBody map[string]interface{}
 	json.Unmarshal(transformed, &respBody)
 	logger.LogResponse(requestID, "gateway_to_client", resp.StatusCode, respBody, duration)
@@ -395,4 +421,125 @@ func (s *Server) sendError(ctx *fasthttp.RequestCtx, statusCode int, errType, me
 		return
 	}
 	ctx.Write(data)
+}
+
+// convertToStreamFormat 将非流式响应转换为流式格式
+//
+// 非流式格式: {"choices":[{"message":{"content":"...","tool_calls":[...]}}]}
+// 流式格式:   {"choices":[{"delta":{"content":"...","tool_calls":[...]}}]}
+func (s *Server) convertToStreamFormat(resp map[string]interface{}, decision *router.Decision, returnRouting bool) map[string]interface{} {
+	result := make(map[string]interface{})
+
+	// 复制基本字段
+	if id, ok := resp["id"]; ok {
+		result["id"] = id
+	}
+	if created, ok := resp["created"]; ok {
+		result["created"] = created
+	}
+	if model, ok := resp["model"]; ok {
+		result["model"] = model
+	} else {
+		result["model"] = ExternalModelName
+	}
+	if object, ok := resp["object"]; ok {
+		result["object"] = object
+	}
+
+	// 转换 choices
+	if choices, ok := resp["choices"].([]interface{}); ok && len(choices) > 0 {
+		newChoices := make([]interface{}, 0, len(choices))
+		for _, choice := range choices {
+			if choiceMap, ok := choice.(map[string]interface{}); ok {
+				newChoice := make(map[string]interface{})
+
+				// 复制 index
+				if index, ok := choiceMap["index"]; ok {
+					newChoice["index"] = index
+				}
+
+				// 复制 finish_reason
+				if finishReason, ok := choiceMap["finish_reason"]; ok {
+					newChoice["finish_reason"] = finishReason
+				}
+
+				// 将 message 转换为 delta
+				if message, ok := choiceMap["message"].(map[string]interface{}); ok {
+					delta := make(map[string]interface{})
+					if role, ok := message["role"]; ok {
+						delta["role"] = role
+					}
+					if content, ok := message["content"]; ok {
+						delta["content"] = content
+					}
+					if toolCalls, ok := message["tool_calls"]; ok {
+						delta["tool_calls"] = toolCalls
+					}
+					newChoice["delta"] = delta
+				}
+
+				newChoices = append(newChoices, newChoice)
+			}
+		}
+		result["choices"] = newChoices
+	}
+
+	// 可选：注入路由信息
+	if returnRouting {
+		routingInfo := map[string]interface{}{
+			"selected_model":   decision.SelectedModel,
+			"complexity_score": decision.ComplexityScore,
+			"reason":           decision.Reason,
+			"bypassed":         decision.Bypassed,
+		}
+		result["routing_info"] = routingInfo
+	}
+
+	return result
+}
+
+// handleForcedNonStreamAsSSE 将非流式响应转换为 SSE 格式返回
+//
+// 当原始请求是流式但被强制改为非流式时（tools 场景），需要将 JSON 响应
+// 包装成 SSE 格式以保持协议一致性，避免客户端解析错误。
+func (s *Server) handleForcedNonStreamAsSSE(ctx *fasthttp.RequestCtx, resp *http.Response,
+	decision *router.Decision, returnRouting bool, requestID string, startTime time.Time) {
+
+	// ========== 读取响应体 ==========
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		s.sendError(ctx, fasthttp.StatusServiceUnavailable, "gateway_error",
+			"Failed to read response: "+err.Error(), "")
+		return
+	}
+
+	duration := time.Since(startTime).Milliseconds()
+
+	// ========== 记录模型到网关的响应日志 ==========
+	var rawRespBody map[string]interface{}
+	if err := json.Unmarshal(body, &rawRespBody); err == nil {
+		logger.LogResponse(requestID, "model_to_gateway", resp.StatusCode, rawRespBody, duration)
+	} else {
+		logger.LogResponse(requestID, "model_to_gateway", resp.StatusCode, map[string]interface{}{"raw": string(body)}, duration)
+	}
+
+	// ========== 转换响应为流式格式 ==========
+	// 非流式响应使用 "message" 字段，流式格式使用 "delta" 字段
+	streamResp := s.convertToStreamFormat(rawRespBody, decision, returnRouting)
+	streamData, _ := json.Marshal(streamResp)
+
+	// ========== 设置 SSE 响应头 ==========
+	ctx.SetContentType("text/event-stream; charset=utf-8")
+	ctx.Response.Header.Set("Cache-Control", "no-cache")
+	ctx.Response.Header.Set("Connection", "keep-alive")
+	ctx.SetStatusCode(fasthttp.StatusOK)
+
+	// ========== 包装为 SSE 格式 ==========
+	// 将流式格式响应包装成 SSE 格式：data: {...}
+	fmt.Fprintf(ctx, "data: %s\n\n", streamData)
+	fmt.Fprint(ctx, "data: [DONE]\n\n")
+
+	// 记录网关到客户端的响应日志
+	duration = time.Since(startTime).Milliseconds()
+	logger.LogResponse(requestID, "gateway_to_client", fasthttp.StatusOK, map[string]interface{}{"stream": true, "forced": true}, duration)
 }
