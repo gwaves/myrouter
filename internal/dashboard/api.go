@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"strconv"
 	"strings"
@@ -35,8 +36,14 @@ func NewServer(store *metrics.Store, addr string) *Server {
 	mux.HandleFunc("/api/v1/analytics/routing", s.handleRoutingStats)
 	mux.HandleFunc("/api/v1/health", s.handleHealth)
 
-	// 静态文件 (embed嵌入)
-	mux.Handle("/", http.FileServer(http.FS(webFS)))
+	// 静态文件 (embed嵌入) - 使用子目录去掉 web/dashboard 前缀
+	subFS, err := fs.Sub(webFS, "web/dashboard")
+	if err != nil {
+		// 如果无法创建子FS，回退到原始方式
+		mux.Handle("/", http.FileServer(http.FS(webFS)))
+	} else {
+		mux.Handle("/", http.FileServer(http.FS(subFS)))
+	}
 
 	s.server = &http.Server{
 		Addr:         addr,

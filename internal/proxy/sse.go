@@ -32,6 +32,8 @@ type SSEStreamer struct {
 	// externalModelName 对外暴露的模型名称
 	// 用于替换响应中的内部模型名
 	externalModelName string
+	// lastDataLine 记录最后一个数据行（用于在 [DONE] 前添加 finish_reason）
+	lastDataLine string
 }
 
 // NewSSEStreamer 创建新的 SSE 流处理器
@@ -91,6 +93,11 @@ func (s *SSEStreamer) Stream() error {
 				writer.Flush()
 				break
 			}
+			// 如果已经收到 [DONE]，连接关闭是正常的，忽略错误
+			if doneSent {
+				writer.Flush()
+				break
+			}
 			// 读取错误，刷新缓冲区后返回
 			writer.Flush()
 			return err
@@ -104,6 +111,10 @@ func (s *SSEStreamer) Stream() error {
 	// 如果后端没有发送 [DONE]，我们自己添加
 	// 这是 SSE 协议的标准结束标记
 	if !doneSent {
+		// 在发送 [DONE] 之前，确保最后一个数据 chunk 有 finish_reason
+		if s.lastDataLine != "" {
+			s.ensureFinishReason(writer, s.lastDataLine)
+		}
 		fmt.Fprint(writer, "data: [DONE]\n\n")
 		writer.Flush()
 	}
@@ -152,9 +163,11 @@ func (s *SSEStreamer) processLine(writer *bufio.Writer, line string, doneSent *b
 		if err != nil {
 			// 转换失败，原样输出
 			fmt.Fprintf(writer, "%s\n", line)
+			s.lastDataLine = line // 记录原始行
 		} else {
 			// 输出转换后的数据
 			fmt.Fprintf(writer, "%s\n", transformed)
+			s.lastDataLine = transformed // 记录转换后的行
 		}
 	} else {
 		// ========== 情况 4: 其他行 ==========
@@ -222,4 +235,46 @@ func (s *SSEStreamer) transformSSELine(line string) (string, error) {
 	}
 
 	return "data: " + string(transformed), nil
+}
+
+// ensureFinishReason 确保最后一个数据 chunk 包含 finish_reason
+// 如果后端没有发送 finish_reason，我们自动添加 finish_reason: "stop"
+// 这是为了避免 OpenClaw 等客户端因为缺少 finish_reason 而重试
+func (s *SSEStreamer) ensureFinishReason(writer *bufio.Writer, dataLine string) {
+	// 提取 "data: " 后的内容
+	content := dataLine
+	if idx := strings.Index(dataLine, ":"); idx >= 0 {
+		content = strings.TrimSpace(dataLine[idx+1:])
+	}
+
+	// 解析 JSON
+	var chunk models.ChatCompletionStreamResponse
+	if err := json.Unmarshal([]byte(content), &chunk); err != nil {
+		// 解析失败，不处理
+		return
+	}
+
+	// 检查是否已经有 finish_reason
+	hasFinishReason := false
+	for _, choice := range chunk.Choices {
+		if choice.FinishReason != nil && *choice.FinishReason != "" {
+			hasFinishReason = true
+			break
+		}
+	}
+
+	// 如果没有 finish_reason，添加一个
+	if !hasFinishReason && len(chunk.Choices) > 0 {
+		stopReason := "stop"
+		for i := range chunk.Choices {
+			chunk.Choices[i].FinishReason = &stopReason
+		}
+
+		// 重新编码并输出
+		transformed, err := json.Marshal(chunk)
+		if err == nil {
+			fmt.Fprintf(writer, "data: %s\n\n", string(transformed))
+			writer.Flush()
+		}
+	}
 }
