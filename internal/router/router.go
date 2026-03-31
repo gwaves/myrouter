@@ -12,6 +12,7 @@ package router
 
 import (
 	"fmt"     // 格式化错误信息
+	"log"     // 日志记录
 	"strings" // 字符串处理
 
 	"myrouter/internal/config" // 配置模块
@@ -161,6 +162,9 @@ func (r *Router) MakeDecision(ctx Context) (*Decision, error) {
 	// ========== 步骤 3: 语义化复杂度分析 + 智能路由 ==========
 	// 提取最后一轮用户的真实发言（过滤记忆注入、tool_result等）
 	userContent := ExtractLastUserContent(ctx.OriginalRequest.Messages)
+	
+	// 记录提取的用户发言（截断显示，避免日志过长）
+	log.Printf("[Router] Extracted user content: %s", truncate(userContent, 200))
 
 	// 进行语义化复杂度分析
 	analysis := SemanticComplexityAnalysis(userContent)
@@ -331,4 +335,12 @@ func CalculateComplexity(ctx Context) int {
 	}
 
 	return score
+}
+
+// truncate 截断字符串，避免日志过长
+func truncate(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen] + "..."
 }
