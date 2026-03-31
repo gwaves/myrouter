@@ -134,6 +134,8 @@ func New(cfg *config.Config) *Router {
 //	                    │ 模型（Phase 1）│
 //	                    └───────────────┘
 func (r *Router) MakeDecision(ctx Context) (*Decision, error) {
+	// 预先计算复杂度评分（所有路由路径都会使用）
+	complexity := CalculateComplexity(ctx)
 
 	// ========== 步骤 1: 检查 Header 强制路由 ==========
 	// X-Force-Model 头允许客户端直接指定要使用的模型
@@ -149,9 +151,9 @@ func (r *Router) MakeDecision(ctx Context) (*Decision, error) {
 		return &Decision{
 			SelectedModel:   ctx.ForceModel,
 			TargetConfig:    modelCfg,
-			ComplexityScore: 0,                    // Bypass 模式下无复杂度评分
+			ComplexityScore: complexity,
 			Reason:          fmt.Sprintf("Header X-Force-Model=%s", ctx.ForceModel),
-			Bypassed:        true,                 // 标记为已 Bypass
+			Bypassed:        true,
 		}, nil
 	}
 
@@ -184,7 +186,7 @@ func (r *Router) MakeDecision(ctx Context) (*Decision, error) {
 		return &Decision{
 			SelectedModel:   defaultModel,
 			TargetConfig:    modelCfg,
-			ComplexityScore: 0,
+			ComplexityScore: complexity, // 使用计算的复杂度
 			Reason:          fmt.Sprintf("Config bypass_fast_model=true, route to %s", defaultModel),
 			Bypassed:        true,
 		}, nil
@@ -208,7 +210,7 @@ func (r *Router) MakeDecision(ctx Context) (*Decision, error) {
 		return &Decision{
 			SelectedModel:   ModelBig,
 			TargetConfig:    modelCfg,
-			ComplexityScore: 0,
+			ComplexityScore: complexity,
 			Reason:          "Small model not configured, fallback to Big",
 			Bypassed:        false,
 		}, nil
@@ -218,7 +220,7 @@ func (r *Router) MakeDecision(ctx Context) (*Decision, error) {
 	return &Decision{
 		SelectedModel:   ModelSmall,
 		TargetConfig:    modelCfg,
-		ComplexityScore: 0,
+		ComplexityScore: complexity,
 		Reason:          "Phase 1 default routing to small model",
 		Bypassed:        false,
 	}, nil
@@ -263,4 +265,83 @@ func ParseForceModel(s string) string {
 func ShouldReturnRouting(s string) bool {
 	s = strings.ToLower(strings.TrimSpace(s))
 	return s == "true" || s == "1" || s == "yes"
+}
+
+// CalculateComplexity 计算请求复杂度评分 (1-10)
+//
+// 基于以下因素计算:
+//   - 消息历史长度
+//   - 最后一条消息长度
+//   - 是否包含代码片段
+//   - 是否包含工具调用
+//
+// 参数:
+//   - ctx: 路由上下文
+//
+// 返回:
+//   - 复杂度评分 (1-10)
+func CalculateComplexity(ctx Context) int {
+	req := ctx.OriginalRequest
+	if req == nil {
+		return 5 // 默认中等复杂度
+	}
+
+	score := 0
+
+	// 1. 消息历史长度评分 (最多3分)
+	msgCount := len(req.Messages)
+	if msgCount > 10 {
+		score += 3
+	} else if msgCount > 5 {
+		score += 2
+	} else if msgCount > 2 {
+		score += 1
+	}
+
+	// 2. 最后一条消息长度评分 (最多3分)
+	if len(req.Messages) > 0 {
+		lastMsg := req.Messages[len(req.Messages)-1]
+		if content, ok := lastMsg.Content.(string); ok {
+			contentLen := len(content)
+			if contentLen > 2000 {
+				score += 3
+			} else if contentLen > 500 {
+				score += 2
+			} else if contentLen > 100 {
+				score += 1
+			}
+		}
+	}
+
+	// 3. 工具调用评分 (最多2分)
+	if len(req.Tools) > 0 {
+		score += 2
+	}
+
+	// 4. 系统提示词复杂度 (最多2分)
+	for _, msg := range req.Messages {
+		if msg.Role == "system" {
+			if content, ok := msg.Content.(string); ok {
+				// 检查是否包含复杂指令（代码、分析等关键词）
+				lowerContent := strings.ToLower(content)
+				if strings.Contains(lowerContent, "code") ||
+					strings.Contains(lowerContent, "分析") ||
+					strings.Contains(lowerContent, "详细") ||
+					strings.Contains(lowerContent, "步骤") {
+					score += 2
+					break
+				}
+			}
+		}
+	}
+
+	// 确保评分在 1-10 范围内
+	if score < 1 {
+		score = 1
+	}
+	if score > 10 {
+		score = 10
+	}
+
+	return score
 }

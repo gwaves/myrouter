@@ -167,9 +167,11 @@ type ObservabilityConfig struct {
 	Enabled bool `yaml:"enabled" json:"enabled"`
 	// DashboardAddr Dashboard监听地址
 	DashboardAddr string `yaml:"dashboard_addr" json:"dashboard_addr"`
+	// DBPath SQLite数据库路径
+	DBPath string `yaml:"db_path" json:"db_path"`
 	// Retention 原始数据保留时长
 	Retention string `yaml:"retention" json:"retention"`
-	// MaxRequests 内存保留请求数
+	// MaxRequests 内存保留请求数（已废弃，保留兼容）
 	MaxRequests int `yaml:"max_requests" json:"max_requests"`
 	// SnapshotInterval 快照更新间隔
 	SnapshotInterval string `yaml:"snapshot_interval" json:"snapshot_interval"`

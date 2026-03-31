@@ -202,27 +202,71 @@ func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
 	logger.LogRequest(requestID, "gateway_to_model", "POST", decision.TargetConfig.APIBase, decision.TargetConfig.Name, req)
 
 	// ========== 步骤 5: 代理请求 ==========
+	// 记录请求发送时间，用于计算TTFB
+	requestSentTime := time.Now()
 	resp, err := s.proxyClient.ProxyRequest(&req, decision.TargetConfig, req.Stream)
+	
+	// TTFB = 收到第一个响应字节的时间 - 请求发送时间
+	var ttfb int64
+	if err == nil {
+		ttfb = time.Since(requestSentTime).Milliseconds()
+	}
+
+	// 计算输入token数
+	inputTokens := 0
+	for _, msg := range req.Messages {
+		if content, ok := msg.Content.(string); ok {
+			inputTokens += len(content) / 4
+		}
+	}
+
 	if err != nil {
 		logger.Error("[Request %s] Failed to proxy request: %v", requestID, err)
+		
+		// 记录错误指标
+		if s.collector != nil {
+			s.collector.RecordRequest(context.Background(), &metrics.RecordRequestInput{
+				ModelType:     decision.SelectedModel,
+				TargetModel:   decision.TargetConfig.Name,
+				Complexity:    decision.ComplexityScore,
+				Duration:      time.Since(startTime),
+				TTFB:          0,
+				InputTokens:   inputTokens,
+				OutputTokens:  0,
+				IsStream:      req.Stream,
+				IsToolCall:    len(req.Tools) > 0,
+				ToolCount:     len(req.Tools),
+				MessageLength: func() int {
+					if len(req.Messages) > 0 {
+						if content, ok := req.Messages[len(req.Messages)-1].Content.(string); ok {
+							return len(content)
+						}
+					}
+					return 0
+				}(),
+				StatusCode:    fasthttp.StatusServiceUnavailable,
+				Error:         err.Error(),
+				ClientIP:      ctx.RemoteIP().String(),
+				UserAgent:     string(ctx.UserAgent()),
+			})
+		}
+		
 		s.sendError(ctx, fasthttp.StatusServiceUnavailable, "model_not_available",
 			"Failed to connect to model: "+err.Error(), "")
 		return
 	}
+
 	// 注意：对于 stream 请求，resp.Body 由 handleStreamResponse 内部关闭
 	// 对于非 stream 请求，在各个 handler 中关闭
-	logger.Info("[Request %s] ProxyRequest succeeded, status: %d, content-length: %d", requestID, resp.StatusCode, resp.ContentLength)
+	logger.Info("[Request %s] ProxyRequest succeeded, status: %d, content-length: %d, ttfb: %dms", requestID, resp.StatusCode, resp.ContentLength, ttfb)
 
 	duration := time.Since(startTime).Milliseconds()
+	outputTokens := 0
 
 	// 记录指标
 	if s.collector != nil {
-		inputTokens := 0
-		outputTokens := 0
-		// 对于非流式响应，尝试读取token数
-		// 流式响应的token数在stream结束时通过其他方式收集
+		// 对于非流式响应，尝试从响应中读取准确token数
 		if !req.Stream && resp.StatusCode == http.StatusOK {
-			// 尝试从响应中读取token数
 			var respBody map[string]interface{}
 			if body, err := io.ReadAll(resp.Body); err == nil {
 				json.Unmarshal(body, &respBody)
@@ -239,30 +283,33 @@ func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
 			}
 		}
 
-		s.collector.RecordRequest(context.Background(), &metrics.RecordRequestInput{
-			ModelType:     decision.SelectedModel,
-			TargetModel:   decision.TargetConfig.Name,
-			Complexity:    decision.ComplexityScore,
-			Duration:      time.Duration(duration) * time.Millisecond,
-			TTFB:          0, // TTFB需要更精细的测量
-			InputTokens:   inputTokens,
-			OutputTokens:  outputTokens,
-			IsStream:      req.Stream,
-			IsToolCall:    len(req.Tools) > 0,
-			ToolCount:     len(req.Tools),
-			MessageLength: func() int {
-				if len(req.Messages) > 0 {
-					if content, ok := req.Messages[len(req.Messages)-1].Content.(string); ok {
-						return len(content)
+		// 对于流式响应，让 handleStreamResponse 负责记录 metrics（以便统计输出token）
+		if !req.Stream {
+			s.collector.RecordRequest(context.Background(), &metrics.RecordRequestInput{
+				ModelType:     decision.SelectedModel,
+				TargetModel:   decision.TargetConfig.Name,
+				Complexity:    decision.ComplexityScore,
+				Duration:      time.Duration(duration) * time.Millisecond,
+				TTFB:          time.Duration(ttfb) * time.Millisecond,
+				InputTokens:   inputTokens,
+				OutputTokens:  outputTokens,
+				IsStream:      req.Stream,
+				IsToolCall:    len(req.Tools) > 0,
+				ToolCount:     len(req.Tools),
+				MessageLength: func() int {
+					if len(req.Messages) > 0 {
+						if content, ok := req.Messages[len(req.Messages)-1].Content.(string); ok {
+							return len(content)
+						}
 					}
-				}
-				return 0
-			}(),
-			StatusCode:    resp.StatusCode,
-			Error:         "",
-			ClientIP:      ctx.RemoteIP().String(),
-			UserAgent:     string(ctx.UserAgent()),
-		})
+					return 0
+				}(),
+				StatusCode:    resp.StatusCode,
+				Error:         "",
+				ClientIP:      ctx.RemoteIP().String(),
+				UserAgent:     string(ctx.UserAgent()),
+			})
+		}
 	}
 
 	// 记录模型到网关的响应日志（流式响应标记，非流式在 handleNonStreamResponse 中补充）
@@ -272,7 +319,7 @@ func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
 
 	// ========== 步骤 6: 处理响应 ==========
 	if req.Stream {
-		s.handleStreamResponse(ctx, resp, decision, routerCtx.ReturnRouting, requestID, startTime)
+		s.handleStreamResponse(ctx, resp, decision, routerCtx.ReturnRouting, requestID, startTime, &req, ttfb, inputTokens)
 	} else {
 		s.handleNonStreamResponse(ctx, resp, decision, routerCtx.ReturnRouting, requestID, startTime)
 	}
@@ -284,7 +331,9 @@ func (s *Server) handleChatCompletions(ctx *fasthttp.RequestCtx) {
 // 如果请求了路由信息，会在首包中注入。
 // 注意：响应中的 model 字段会被替换为 ExternalModelName。
 func (s *Server) handleStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Response,
-	decision *router.Decision, returnRouting bool, requestID string, startTime time.Time) {
+	decision *router.Decision, returnRouting bool, requestID string, startTime time.Time,
+	req *models.ChatCompletionRequest, ttfb int64, inputTokens int) {
+	_ = req // 避免未使用参数警告
 
 	// 检查上游响应状态码
 	if resp.StatusCode != http.StatusOK {
@@ -306,6 +355,42 @@ func (s *Server) handleStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Respo
 	ctx.SetBodyStreamWriter(func(w *bufio.Writer) {
 		// 确保在 stream writer 完成时关闭 resp.Body
 		defer resp.Body.Close()
+
+		// 统计输出token数
+		outputTokenCount := 0
+		streamStartTime := time.Now()
+
+		// 确保流结束后记录 metrics
+		defer func() {
+			if s.collector != nil {
+				duration := time.Since(startTime).Milliseconds()
+				s.collector.RecordRequest(context.Background(), &metrics.RecordRequestInput{
+					ModelType:     decision.SelectedModel,
+					TargetModel:   decision.TargetConfig.Name,
+					Complexity:    decision.ComplexityScore,
+					Duration:      time.Duration(duration) * time.Millisecond,
+					TTFB:          time.Duration(ttfb) * time.Millisecond,
+					InputTokens:   inputTokens,
+					OutputTokens:  outputTokenCount,
+					IsStream:      true,
+					IsToolCall:    len(req.Tools) > 0,
+					ToolCount:     len(req.Tools),
+					MessageLength: func() int {
+						if len(req.Messages) > 0 {
+							if content, ok := req.Messages[len(req.Messages)-1].Content.(string); ok {
+								return len(content)
+							}
+						}
+						return 0
+					}(),
+					StatusCode:    resp.StatusCode,
+					Error:         "",
+					ClientIP:      ctx.RemoteIP().String(),
+					UserAgent:     string(ctx.UserAgent()),
+				})
+			}
+			_ = streamStartTime // 避免未使用变量警告
+		}()
 
 		// 注入路由信息（可选）
 		if returnRouting {
@@ -346,6 +431,35 @@ func (s *Server) handleStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Respo
 					// 替换 model 字段
 					line = bytes.Replace(line, []byte(`"model":""`), []byte(`"model":"`+ExternalModelName+`"`), -1)
 					line = bytes.Replace(line, []byte(`"model": ""`), []byte(`"model": "`+ExternalModelName+`"`), -1)
+					
+					// 统计输出token（从content字段或tool_calls估算）
+					var chunk map[string]interface{}
+					if err := json.Unmarshal(content, &chunk); err == nil {
+						if choices, ok := chunk["choices"].([]interface{}); ok {
+							for _, choice := range choices {
+								if choiceMap, ok := choice.(map[string]interface{}); ok {
+									if delta, ok := choiceMap["delta"].(map[string]interface{}); ok {
+										// 统计 content
+										if content, ok := delta["content"].(string); ok && content != "" {
+											outputTokenCount += len(content) / 4 // 估算：1 token ≈ 4字符
+										}
+										// 统计 tool_calls（如果有）
+										if toolCalls, ok := delta["tool_calls"].([]interface{}); ok {
+											for _, tc := range toolCalls {
+												if tcMap, ok := tc.(map[string]interface{}); ok {
+													if function, ok := tcMap["function"].(map[string]interface{}); ok {
+														if args, ok := function["arguments"].(string); ok {
+															outputTokenCount += len(args) / 4
+														}
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
 				}
 			}
 			
@@ -356,7 +470,7 @@ func (s *Server) handleStreamResponse(ctx *fasthttp.RequestCtx, resp *http.Respo
 
 		// 记录网关到客户端的响应日志
 		duration := time.Since(startTime).Milliseconds()
-		logger.LogResponse(requestID, "gateway_to_client", fasthttp.StatusOK, map[string]interface{}{"stream": true}, duration)
+		logger.LogResponse(requestID, "gateway_to_client", fasthttp.StatusOK, map[string]interface{}{"stream": true, "output_tokens_estimated": outputTokenCount}, duration)
 	})
 }
 

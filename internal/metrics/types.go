@@ -42,7 +42,7 @@ type Snapshot struct {
 	Timestamp     time.Time `json:"timestamp"`
 
 	// 吞吐量
-	QPS           float64   `json:"qps"`                 // 当前QPS (最近1分钟)
+	QPM           float64   `json:"qpm"`                 // 当前QPM (最近1分钟请求数)
 	TotalRequests int64     `json:"total_requests"`      // 总请求数
 
 	// 延迟
@@ -71,12 +71,15 @@ type Snapshot struct {
 
 // TimePoint 单时间点指标 (用于时序图)
 type TimePoint struct {
-	Timestamp     int64   `json:"timestamp"`         // Unix毫秒时间戳
-	QPS           float64 `json:"qps"`
-	Latency       float64 `json:"latency_ms"`
-	ErrorRate     float64 `json:"error_rate"`
-	BigRatio      float64 `json:"big_ratio"`
-	RequestCount  int     `json:"request_count"`
+	Timestamp      int64   `json:"timestamp"`          // Unix毫秒时间戳
+	QPS            float64 `json:"qps"`
+	TPM            int64   `json:"tpm"`                // Tokens Per Minute (input + output)
+	InputTokens    int64   `json:"input_tokens"`       // 输入token数
+	OutputTokens   int64   `json:"output_tokens"`      // 输出token数
+	Latency        float64 `json:"latency_ms"`
+	ErrorRate      float64 `json:"error_rate"`
+	BigRatio       float64 `json:"big_ratio"`
+	RequestCount   int     `json:"request_count"`
 }
 
 // TimeSeries 时序数据

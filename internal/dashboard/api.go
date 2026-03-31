@@ -8,21 +8,24 @@ import (
 	"strings"
 	"time"
 
+	"myrouter/internal/config"
 	"myrouter/internal/metrics"
 )
 
 // Server Dashboard HTTP Server
 type Server struct {
 	store  *metrics.Store
+	config *config.Config
 	server *http.Server
 	addr   string
 }
 
 // NewServer 创建 Dashboard Server
-func NewServer(store *metrics.Store, addr string) *Server {
+func NewServer(store *metrics.Store, cfg *config.Config, addr string) *Server {
 	s := &Server{
-		store: store,
-		addr:  addr,
+		store:  store,
+		config: cfg,
+		addr:   addr,
 	}
 
 	mux := http.NewServeMux()
@@ -34,6 +37,7 @@ func NewServer(store *metrics.Store, addr string) *Server {
 	mux.HandleFunc("/api/v1/requests/", s.handleRequestDetail)
 	mux.HandleFunc("/api/v1/analytics/models", s.handleModelStats)
 	mux.HandleFunc("/api/v1/analytics/routing", s.handleRoutingStats)
+	mux.HandleFunc("/api/v1/config/models", s.handleModelConfig)  // 新增
 	mux.HandleFunc("/api/v1/health", s.handleHealth)
 
 	// 静态文件 (embed嵌入) - 使用子目录去掉 web/dashboard 前缀
@@ -78,8 +82,8 @@ func (s *Server) handleTrend(w http.ResponseWriter, r *http.Request) {
 		rangeParam = "1h"
 	}
 
-	// 根据range计算points (简化实现)
-	points := generateMockTimeSeries(rangeParam)
+	// 从 store 获取真实的时序数据
+	points := s.store.GetTimeSeries(rangeParam)
 
 	respondJSON(w, map[string]interface{}{
 		"range":    rangeParam,
@@ -194,40 +198,36 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleModelConfig 返回配置的模型信息
+func (s *Server) handleModelConfig(w http.ResponseWriter, r *http.Request) {
+	if s.config == nil {
+		respondJSON(w, map[string]interface{}{
+			"fast":  map[string]string{"name": "fast", "display": "Fast Model"},
+			"small": map[string]string{"name": "small", "display": "Small Model"},
+			"big":   map[string]string{"name": "big", "display": "Big Model"},
+		})
+		return
+	}
+
+	respondJSON(w, map[string]interface{}{
+		"fast": map[string]string{
+			"name":    s.config.Models.Fast.Name,
+			"display": "Fast (" + s.config.Models.Fast.Name + ")",
+		},
+		"small": map[string]string{
+			"name":    s.config.Models.Small.Name,
+			"display": "Small (" + s.config.Models.Small.Name + ")",
+		},
+		"big": map[string]string{
+			"name":    s.config.Models.Big.Name,
+			"display": "Big (" + s.config.Models.Big.Name + ")",
+		},
+	})
+}
+
 // respondJSON 返回JSON响应
 func respondJSON(w http.ResponseWriter, data interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	json.NewEncoder(w).Encode(data)
-}
-
-// generateMockTimeSeries 生成模拟时序数据 (简化实现)
-func generateMockTimeSeries(rangeParam string) []metrics.TimePoint {
-	now := time.Now()
-	var points []metrics.TimePoint
-
-	// 根据range确定点数
-	count := 60
-	switch rangeParam {
-	case "6h":
-		count = 72
-	case "24h":
-		count = 96
-	case "7d":
-		count = 168
-	}
-
-	for i := count; i >= 0; i-- {
-		timestamp := now.Add(-time.Duration(i) * time.Minute).UnixMilli()
-		points = append(points, metrics.TimePoint{
-			Timestamp:    timestamp,
-			QPS:          10 + float64(i%5),
-			Latency:      200 + float64(i%100),
-			ErrorRate:    float64(i%3) / 100,
-			BigRatio:     0.35,
-			RequestCount: int(10 + float64(i%5)),
-		})
-	}
-
-	return points
 }

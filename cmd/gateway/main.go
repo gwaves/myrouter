@@ -22,6 +22,7 @@ import (
 	"os"        // 操作系统功能
 	"os/signal" // 信号处理
 	"syscall"   // 系统调用常量
+	"time"      // 时间处理
 
 	"github.com/valyala/fasthttp" // 高性能 HTTP 服务器库
 
@@ -96,7 +97,24 @@ func main() {
 	var metricsStore *metrics.Store
 	var collector *metrics.Collector
 	if cfg.Observability.Enabled {
-		metricsStore = metrics.NewStore(cfg.Observability.MaxRequests)
+		// 使用 SQLite 持久化，默认路径为数据目录
+		dbPath := cfg.Observability.DBPath
+		if dbPath == "" {
+			dbPath = "data/metrics.db"
+		}
+		// 确保目录存在
+		if err := os.MkdirAll("data", 0755); err != nil {
+			logger.Error("Failed to create data dir: %v", err)
+		}
+		metricsStore = metrics.NewStore(dbPath)
+		
+		// 设置保留时间
+		if cfg.Observability.Retention != "" {
+			if d, err := time.ParseDuration(cfg.Observability.Retention); err == nil {
+				metricsStore.SetRetention(d)
+			}
+		}
+		
 		collector = metrics.NewCollector(metricsStore)
 	}
 
@@ -106,7 +124,7 @@ func main() {
 	// ========== 阶段 2.5: 启动 Dashboard ==========
 	var dashboardSrv *dashboard.Server
 	if cfg.Observability.Enabled && metricsStore != nil {
-		dashboardSrv = dashboard.NewServer(metricsStore, cfg.Observability.DashboardAddr)
+		dashboardSrv = dashboard.NewServer(metricsStore, cfg, cfg.Observability.DashboardAddr)
 		go func() {
 			logger.Info("Starting Dashboard on %s", cfg.Observability.DashboardAddr)
 			if err := dashboardSrv.Start(); err != nil {
