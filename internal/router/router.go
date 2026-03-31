@@ -104,7 +104,7 @@ func New(cfg *config.Config) *Router {
 // 这是路由器的核心方法，按照以下优先级顺序决策:
 // 1. 检查 X-Force-Model 头（强制路由）
 // 2. 检查配置 bypass_fast_model（配置绕过）
-// 3. 默认路由到 Small 模型
+// 3. 语义化复杂度分析 → 智能路由
 //
 // 参数:
 //   - ctx: 路由上下文，包含请求信息和配置
@@ -112,65 +112,32 @@ func New(cfg *config.Config) *Router {
 // 返回:
 //   - *Decision: 路由决策结果
 //   - error: 如果决策失败返回错误（如指定了未配置的模型）
-//
-// 决策流程图:
-//
-//	                    ┌─────────────────┐
-//	                    │   收到请求       │
-//	                    └────────┬────────┘
-//	                             ▼
-//	              ┌──────────────────────────────┐
-//	         是   │ X-Force-Model 头存在且有效？  │──────▶ 使用该模型（Bypass）
-//	              └─────────────┬────────────────┘
-//	                            │ 否
-//	                            ▼
-//	              ┌──────────────────────────────┐
-//	         是   │ bypass_fast_model = true?    │──────▶ 使用 DefaultModel（Bypass）
-//	              └─────────────┬────────────────┘
-//	                            │ 否
-//	                            ▼
-//	                    ┌───────────────┐
-//	                    │ 路由到 Small  │
-//	                    │ 模型（Phase 1）│
-//	                    └───────────────┘
 func (r *Router) MakeDecision(ctx Context) (*Decision, error) {
-	// 预先计算复杂度评分（所有路由路径都会使用）
-	complexity := CalculateComplexity(ctx)
-
 	// ========== 步骤 1: 检查 Header 强制路由 ==========
-	// X-Force-Model 头允许客户端直接指定要使用的模型
-	// 这绕过了所有自动路由逻辑
 	if ctx.ForceModel != "" && ctx.ForceModel != "default" {
-		// 验证请求的模型是否已配置
 		modelCfg := r.config.GetModelConfig(ctx.ForceModel)
 		if modelCfg == nil || modelCfg.APIBase == "" {
 			return nil, fmt.Errorf("invalid X-Force-Model: %s (model not configured)", ctx.ForceModel)
 		}
 
-		// 返回强制路由决策
 		return &Decision{
 			SelectedModel:   ctx.ForceModel,
 			TargetConfig:    modelCfg,
-			ComplexityScore: complexity,
+			ComplexityScore: 5,
 			Reason:          fmt.Sprintf("Header X-Force-Model=%s", ctx.ForceModel),
 			Bypassed:        true,
 		}, nil
 	}
 
 	// ========== 步骤 2: 检查 Config Bypass ==========
-	// 如果配置中设置了 bypass_fast_model = true
-	// 直接路由到默认模型，不经过复杂度分析
 	if r.config.Router.BypassFastModel {
-		// 确定默认模型（配置中指定或使用保守默认值）
 		defaultModel := r.config.Router.DefaultModel
 		if defaultModel == "" {
-			defaultModel = ModelBig // 保守策略：未指定时使用 Big 模型
+			defaultModel = ModelBig
 		}
 
-		// 获取默认模型配置
 		modelCfg := r.config.GetModelConfig(defaultModel)
 		if modelCfg == nil || modelCfg.APIBase == "" {
-			// 如果默认模型未配置，尝试另一个模型作为后备
 			if defaultModel == ModelBig {
 				defaultModel = ModelSmall
 			} else {
@@ -182,46 +149,66 @@ func (r *Router) MakeDecision(ctx Context) (*Decision, error) {
 			}
 		}
 
-		// 返回 Bypass 决策
 		return &Decision{
 			SelectedModel:   defaultModel,
 			TargetConfig:    modelCfg,
-			ComplexityScore: complexity, // 使用计算的复杂度
+			ComplexityScore: 5,
 			Reason:          fmt.Sprintf("Config bypass_fast_model=true, route to %s", defaultModel),
 			Bypassed:        true,
 		}, nil
 	}
 
-	// ========== 步骤 3: Phase 1 默认路由 ==========
-	// Phase 1: 默认路由到 Small 模型
-	// Phase 2: 将在此处调用 Fast 模型进行复杂度分析
+	// ========== 步骤 3: 语义化复杂度分析 + 智能路由 ==========
+	// 提取最后一轮用户的真实发言（过滤记忆注入、tool_result等）
+	userContent := ExtractLastUserContent(ctx.OriginalRequest.Messages)
 
-	// 首先尝试 Small 模型
-	modelCfg := r.config.GetModelConfig(ModelSmall)
-	if modelCfg == nil || modelCfg.APIBase == "" {
-		// Small 未配置，回退到 Big 模型
-		modelCfg = r.config.GetModelConfig(ModelBig)
+	// 进行语义化复杂度分析
+	analysis := SemanticComplexityAnalysis(userContent)
+
+	// 基于复杂度阈值路由
+	threshold := r.config.Router.ComplexityThreshold
+	if threshold == 0 {
+		threshold = 5 // 默认阈值
+	}
+
+	if analysis.Score <= threshold {
+		// 简单任务 → Small 模型
+		modelCfg := r.config.GetModelConfig(ModelSmall)
 		if modelCfg == nil || modelCfg.APIBase == "" {
-			// 没有任何模型可用
-			return nil, fmt.Errorf("no model configured")
+			// Small 未配置，回退到 Big
+			modelCfg = r.config.GetModelConfig(ModelBig)
+			if modelCfg == nil || modelCfg.APIBase == "" {
+				return nil, fmt.Errorf("no model configured")
+			}
+			return &Decision{
+				SelectedModel:   ModelBig,
+				TargetConfig:    modelCfg,
+				ComplexityScore: analysis.Score,
+				Reason:          fmt.Sprintf("Complexity=%d(%s), Small not configured, fallback to Big", analysis.Score, analysis.Category),
+				Bypassed:        false,
+			}, nil
 		}
 
-		// 回退到 Big 模型
 		return &Decision{
-			SelectedModel:   ModelBig,
+			SelectedModel:   ModelSmall,
 			TargetConfig:    modelCfg,
-			ComplexityScore: complexity,
-			Reason:          "Small model not configured, fallback to Big",
+			ComplexityScore: analysis.Score,
+			Reason:          fmt.Sprintf("Complexity=%d(%s) <= threshold(%d), use Small. %s", analysis.Score, analysis.Category, threshold, analysis.Reason),
 			Bypassed:        false,
 		}, nil
 	}
 
-	// 默认路由到 Small 模型
+	// 复杂任务 → Big 模型
+	modelCfg := r.config.GetModelConfig(ModelBig)
+	if modelCfg == nil || modelCfg.APIBase == "" {
+		return nil, fmt.Errorf("no big model configured")
+	}
+
 	return &Decision{
-		SelectedModel:   ModelSmall,
+		SelectedModel:   ModelBig,
 		TargetConfig:    modelCfg,
-		ComplexityScore: complexity,
-		Reason:          "Phase 1 default routing to small model",
+		ComplexityScore: analysis.Score,
+		Reason:          fmt.Sprintf("Complexity=%d(%s) > threshold(%d), use Big. %s", analysis.Score, analysis.Category, threshold, analysis.Reason),
 		Bypassed:        false,
 	}, nil
 }
