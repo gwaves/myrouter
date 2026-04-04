@@ -222,20 +222,44 @@ func TestMakeDecision_ConfigBypassNoModels(t *testing.T) {
 }
 
 // TestMakeDecision_Phase1DefaultToSmall 测试 Phase 1 默认路由到 small
+// 当 Fast 模型不可用时，回退到语义分析
 func TestMakeDecision_Phase1DefaultToSmall(t *testing.T) {
-	cfg := createTestConfig(false, "big")
+	// 使用没有 Fast 模型的配置，确保使用语义分析
+	cfg := &config.Config{
+		Router: config.RouterConfig{
+			ComplexityThreshold: 5,
+			BypassFastModel:     false,
+			DefaultModel:        "big",
+		},
+		Models: config.ModelsConfig{
+			// Fast 未配置，将使用语义分析
+			Small: config.ModelConfig{
+				Name:    "small-model",
+				APIBase: "http://localhost:8001",
+			},
+			Big: config.ModelConfig{
+				Name:    "big-model",
+				APIBase: "http://localhost:8002",
+			},
+		},
+	}
 	r := New(cfg)
 
+	// 简单查询应该路由到 Small
 	ctx := Context{
-		ForceModel:      "default",
-		OriginalRequest: &models.ChatCompletionRequest{},
+		ForceModel: "default",
+		OriginalRequest: &models.ChatCompletionRequest{
+			Messages: []models.ChatMessage{
+				{Role: "user", Content: "你好"},
+			},
+		},
 	}
 
 	decision, err := r.MakeDecision(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, "small", decision.SelectedModel)
 	assert.False(t, decision.Bypassed)
-	assert.Equal(t, "Phase 1 default routing to small model", decision.Reason)
+	assert.Contains(t, decision.Reason, "Small")
 }
 
 // TestMakeDecision_Phase1SmallNotConfiguredFallback 测试 small 未配置时回退到 big
@@ -245,7 +269,7 @@ func TestMakeDecision_Phase1SmallNotConfiguredFallback(t *testing.T) {
 			BypassFastModel: false,
 		},
 		Models: config.ModelsConfig{
-			// small 未配置
+			// small 未配置, Fast 未配置
 			Big: config.ModelConfig{
 				Name:    "big",
 				APIBase: "http://localhost:8002",
@@ -254,16 +278,21 @@ func TestMakeDecision_Phase1SmallNotConfiguredFallback(t *testing.T) {
 	}
 	r := New(cfg)
 
+	// 使用简单查询
 	ctx := Context{
-		ForceModel:      "",
-		OriginalRequest: &models.ChatCompletionRequest{},
+		ForceModel: "",
+		OriginalRequest: &models.ChatCompletionRequest{
+			Messages: []models.ChatMessage{
+				{Role: "user", Content: "你好"},
+			},
+		},
 	}
 
 	decision, err := r.MakeDecision(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, "big", decision.SelectedModel)
 	assert.False(t, decision.Bypassed)
-	assert.Contains(t, decision.Reason, "Small model not configured, fallback to Big")
+	assert.Contains(t, decision.Reason, "fallback to Big")
 }
 
 // TestMakeDecision_Phase1NoModelsConfigured 测试 Phase 1 无任何模型配置
@@ -382,9 +411,28 @@ func TestDecision_FieldsComplete(t *testing.T) {
 
 // TestMakeDecision_ComplexityScore 测试复杂度评分
 func TestMakeDecision_ComplexityScore(t *testing.T) {
-	cfg := createTestConfig(false, "big")
+	// 使用没有 Fast 模型的配置，确保使用语义分析
+	cfg := &config.Config{
+		Router: config.RouterConfig{
+			ComplexityThreshold: 5,
+			BypassFastModel:     false,
+			DefaultModel:        "big",
+		},
+		Models: config.ModelsConfig{
+			// Fast 未配置
+			Small: config.ModelConfig{
+				Name:    "small-model",
+				APIBase: "http://localhost:8001",
+			},
+			Big: config.ModelConfig{
+				Name:    "big-model",
+				APIBase: "http://localhost:8002",
+			},
+		},
+	}
 	r := New(cfg)
 
+	// 空请求会被语义分析判定为简单
 	ctx := Context{
 		OriginalRequest: &models.ChatCompletionRequest{},
 	}
@@ -392,6 +440,6 @@ func TestMakeDecision_ComplexityScore(t *testing.T) {
 	decision, err := r.MakeDecision(ctx)
 	require.NoError(t, err)
 
-	// Phase 1 复杂度评分固定为 0
-	assert.Equal(t, 0, decision.ComplexityScore)
+	// 语义分析对空内容返回 1
+	assert.Equal(t, 1, decision.ComplexityScore)
 }

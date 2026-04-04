@@ -11,9 +11,11 @@
 package router
 
 import (
+	"context" // 上下文
 	"fmt"     // 格式化错误信息
 	"log"     // 日志记录
 	"strings" // 字符串处理
+	"time"    // 时间
 
 	"myrouter/internal/config" // 配置模块
 	"myrouter/pkg/models"      // 请求模型定义
@@ -79,6 +81,12 @@ type Context struct {
 type Router struct {
 	// config 全局配置引用
 	config *config.Config
+
+	// fastAnalyzer Fast 模型分析器
+	fastAnalyzer *FastAnalyzer
+
+	// useFastAnalysis 是否启用 Fast 模型分析
+	useFastAnalysis bool
 }
 
 // ========== 路由器初始化 ==========
@@ -95,7 +103,18 @@ type Router struct {
 //   router := router.New(cfg)
 //   decision, err := router.MakeDecision(ctx)
 func New(cfg *config.Config) *Router {
-	return &Router{config: cfg}
+	r := &Router{config: cfg}
+
+	// 初始化 Fast 模型分析器（如果配置了 Fast 模型）
+	if fastCfg := cfg.GetModelConfig(ModelFast); fastCfg != nil && fastCfg.APIBase != "" {
+		r.fastAnalyzer = NewFastAnalyzer(fastCfg)
+		r.useFastAnalysis = true
+		log.Printf("[Router] Fast analyzer initialized with model: %s", fastCfg.Name)
+	} else {
+		log.Printf("[Router] Fast analyzer not available, using semantic analysis only")
+	}
+
+	return r
 }
 
 // ========== 核心路由逻辑 ==========
@@ -159,13 +178,105 @@ func (r *Router) MakeDecision(ctx Context) (*Decision, error) {
 		}, nil
 	}
 
-	// ========== 步骤 3: 语义化复杂度分析 + 智能路由 ==========
+	// ========== 步骤 3: Fast 模型分析 + 智能路由 ==========
 	// 提取最后一轮用户的真实发言（过滤记忆注入、tool_result等）
 	userContent := ExtractLastUserContent(ctx.OriginalRequest.Messages)
-	
+
 	// 记录提取的用户发言（截断显示，避免日志过长）
 	log.Printf("[Router] Extracted user content: %s", truncate(userContent, 200))
 
+	// 使用 Fast 模型分析（如果可用）
+	if r.useFastAnalysis && r.fastAnalyzer != nil {
+		return r.makeDecisionWithFastModel(ctx, userContent)
+	}
+
+	// 回退到语义化分析
+	return r.makeDecisionWithSemanticAnalysis(ctx, userContent)
+}
+
+// makeDecisionWithFastModel 使用 Fast 模型进行决策
+func (r *Router) makeDecisionWithFastModel(ctx Context, userContent string) (*Decision, error) {
+	// 调用 Fast 模型分析
+	// 使用配置中的超时时间，默认 30 秒
+	timeout := time.Duration(r.config.Models.Fast.GetTimeoutDuration()) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	analysisCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	fastResult, err := r.fastAnalyzer.Analyze(analysisCtx, ctx.OriginalRequest.Messages)
+	if err != nil {
+		log.Printf("[Router] Fast model analysis failed: %v, fallback to semantic analysis", err)
+		return r.makeDecisionWithSemanticAnalysis(ctx, userContent)
+	}
+
+	log.Printf("[Router] Fast analysis: related=%v, complexity=%d, reason=%s",
+		fastResult.IsRelatedToHistory, fastResult.CurrentComplexity, fastResult.Reason)
+
+	// 决策逻辑：基于复杂度评分选择模型
+	// 复杂度 <= 阈值 -> Small 模型
+	// 复杂度 > 阈值 -> Big 模型
+	// 历史关联性用于解释，不直接决定路由
+
+	threshold := r.config.Router.ComplexityThreshold
+	if threshold == 0 {
+		threshold = 5 // 默认阈值
+	}
+
+	if fastResult.CurrentComplexity <= threshold {
+		// 简单任务 -> Small 模型（无论是否与历史相关）
+		modelCfg := r.config.GetModelConfig(ModelSmall)
+		if modelCfg == nil || modelCfg.APIBase == "" {
+			// Small 未配置，回退到 Big
+			modelCfg = r.config.GetModelConfig(ModelBig)
+			if modelCfg == nil || modelCfg.APIBase == "" {
+				return nil, fmt.Errorf("no model configured")
+			}
+			return &Decision{
+				SelectedModel:   ModelBig,
+				TargetConfig:    modelCfg,
+				ComplexityScore: fastResult.CurrentComplexity,
+				Reason:          fmt.Sprintf("Fast: simple task(complexity=%d <= %d), but Small not configured, use Big. %s", fastResult.CurrentComplexity, threshold, fastResult.Reason),
+				Bypassed:        false,
+			}, nil
+		}
+
+		relatedStr := "independent"
+		if fastResult.IsRelatedToHistory {
+			relatedStr = "related"
+		}
+		return &Decision{
+			SelectedModel:   ModelSmall,
+			TargetConfig:    modelCfg,
+			ComplexityScore: fastResult.CurrentComplexity,
+			Reason:          fmt.Sprintf("Fast: %s simple task(complexity=%d <= %d), use Small. %s", relatedStr, fastResult.CurrentComplexity, threshold, fastResult.Reason),
+			Bypassed:        false,
+		}, nil
+	}
+
+
+	// 复杂任务 -> Big 模型
+	modelCfg := r.config.GetModelConfig(ModelBig)
+	if modelCfg == nil || modelCfg.APIBase == "" {
+		return nil, fmt.Errorf("no big model configured")
+	}
+
+	relatedStr := "independent"
+	if fastResult.IsRelatedToHistory {
+		relatedStr = "related"
+	}
+	return &Decision{
+		SelectedModel:   ModelBig,
+		TargetConfig:    modelCfg,
+		ComplexityScore: fastResult.CurrentComplexity,
+		Reason:          fmt.Sprintf("Fast: %s complex task(complexity=%d > %d), use Big. %s", relatedStr, fastResult.CurrentComplexity, threshold, fastResult.Reason),
+		Bypassed:        false,
+	}, nil
+}
+
+// makeDecisionWithSemanticAnalysis 使用语义分析进行决策（回退方案）
+func (r *Router) makeDecisionWithSemanticAnalysis(ctx Context, userContent string) (*Decision, error) {
 	// 进行语义化复杂度分析
 	analysis := SemanticComplexityAnalysis(userContent)
 

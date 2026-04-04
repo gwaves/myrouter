@@ -38,12 +38,13 @@ logging:
     filename: "content.log"
 
 models:
-  # Fast 模型：用于复杂度分析（Phase 2 启用）
+  # Fast 模型：用于复杂度分析
+  # 判断当前问题与历史对话的关联性及复杂度
   fast:
-    name: "qwen2.5-7b"
-    api_base: "http://localhost:8000/v1"
-    api_key: "${FAST_API_KEY}"
-    timeout_ms: 5000
+    name: "qwen3.5-35b-a3b"
+    api_base: "http://192.168.88.174:8080/v1"
+    api_key: "sk-bf-6c2366b7-753f-4d66-913f-553490524c7e"
+    timeout_ms: 30000
     parameters:
       temperature: 0.1
       max_tokens: 256
