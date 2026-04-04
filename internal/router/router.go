@@ -13,12 +13,12 @@ package router
 import (
 	"context" // 上下文
 	"fmt"     // 格式化错误信息
-	"log"     // 日志记录
 	"strings" // 字符串处理
 	"time"    // 时间
 
-	"myrouter/internal/config" // 配置模块
-	"myrouter/pkg/models"      // 请求模型定义
+	"myrouter/internal/config"  // 配置模块
+	"myrouter/internal/logger"  // 日志模块
+	"myrouter/pkg/models"       // 请求模型定义
 )
 
 // ========== 模型名称常量 ==========
@@ -109,9 +109,9 @@ func New(cfg *config.Config) *Router {
 	if fastCfg := cfg.GetModelConfig(ModelFast); fastCfg != nil && fastCfg.APIBase != "" {
 		r.fastAnalyzer = NewFastAnalyzer(fastCfg)
 		r.useFastAnalysis = true
-		log.Printf("[Router] Fast analyzer initialized with model: %s", fastCfg.Name)
+		logger.Info("[Router] Fast analyzer initialized with model: %s", fastCfg.Name)
 	} else {
-		log.Printf("[Router] Fast analyzer not available, using semantic analysis only")
+		logger.Info("[Router] Fast analyzer not available, using semantic analysis only")
 	}
 
 	return r
@@ -182,9 +182,6 @@ func (r *Router) MakeDecision(ctx Context) (*Decision, error) {
 	// 提取最后一轮用户的真实发言（过滤记忆注入、tool_result等）
 	userContent := ExtractLastUserContent(ctx.OriginalRequest.Messages)
 
-	// 记录提取的用户发言（截断显示，避免日志过长）
-	log.Printf("[Router] Extracted user content: %s", truncate(userContent, 200))
-
 	// 使用 Fast 模型分析（如果可用）
 	if r.useFastAnalysis && r.fastAnalyzer != nil {
 		return r.makeDecisionWithFastModel(ctx, userContent)
@@ -207,11 +204,11 @@ func (r *Router) makeDecisionWithFastModel(ctx Context, userContent string) (*De
 
 	fastResult, err := r.fastAnalyzer.Analyze(analysisCtx, ctx.OriginalRequest.Messages)
 	if err != nil {
-		log.Printf("[Router] Fast model analysis failed: %v, fallback to semantic analysis", err)
+		logger.Warn("[Router] Fast model analysis failed: %v, fallback to semantic analysis", err)
 		return r.makeDecisionWithSemanticAnalysis(ctx, userContent)
 	}
 
-	log.Printf("[Router] Fast analysis: related=%v, complexity=%d, reason=%s",
+	logger.Info("[Router] Fast analysis: related=%v, complexity=%d, reason=%s",
 		fastResult.IsRelatedToHistory, fastResult.CurrentComplexity, fastResult.Reason)
 
 	// 决策逻辑：基于复杂度评分选择模型
