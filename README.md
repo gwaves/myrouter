@@ -28,7 +28,7 @@
 
 ```bash
 # 克隆仓库
-git clone https://github.com/yourusername/myrouter.git
+git clone https://github.com/gwaves/myrouter.git
 cd myrouter
 
 # 构建（需要 Go 1.21+）
@@ -355,7 +355,7 @@ make run
 
 ## 💬 联系方式
 
-- Issue: [GitHub Issues](https://github.com/yourusername/myrouter/issues)
+- Issue: [GitHub Issues](https://github.com/gwaves/myrouter/issues)
 - 邮件: your-email@example.com
 
 ---
