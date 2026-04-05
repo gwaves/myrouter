@@ -1,0 +1,41 @@
+version: '3.8'
+
+services:
+  gateway:
+    image: ghcr.io/yourusername/myrouter:latest
+    container_name: myrouter
+    restart: unless-stopped
+    ports:
+      - "8080:8080"   # Gateway API
+      - "8081:8081"   # Dashboard
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - ./logs:/app/logs
+      - ./data:/app/data
+    environment:
+      # API Keys - 请替换为实际值
+      - FAST_API_KEY=${FAST_API_KEY:-}
+      - SMALL_API_KEY=${SMALL_API_KEY:-}
+      - BIG_API_KEY=${BIG_API_KEY:-}
+    command: ["./gateway", "--config", "config.yaml", "--port", "8080", "--host", "0.0.0.0"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    networks:
+      - myrouter
+    # 资源限制（可选）
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 1G
+        reservations:
+          cpus: '0.5'
+          memory: 256M
+
+networks:
+  myrouter:
+    driver: bridge

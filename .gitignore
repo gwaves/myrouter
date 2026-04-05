@@ -1,18 +1,21 @@
 # Binaries
 bin/
+gateway
 *.exe
-*.dll
-*.so
-*.dylib
 
-# Test binary
-*.test
+# Logs
+logs/
+*.log
 
-# Output of the go coverage tool
-*.out
+# Data
+data/
+*.db
+*.db-shm
+*.db-wal
 
-# Go vendor directory
-vendor/
+# Config (不要提交真实的 API Key)
+config.yaml
+!config.yaml.example
 
 # IDE
 .idea/
@@ -25,15 +28,11 @@ vendor/
 .DS_Store
 Thumbs.db
 
-# Logs
-*.log
-logs/
+# Test
+coverage.out
+*.test
 
-# Environment variables
-.env
-.env.local
-
-# Config with sensitive data
-config.local.yaml
-config.prod.yaml
-reference/
+# Build artifacts
+dist/
+*.tar.gz
+*.zip

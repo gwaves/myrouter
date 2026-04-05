@@ -1,0 +1,95 @@
+# MyRouter 配置文件示例
+# 复制此文件为 config.yaml 并根据实际情况修改
+
+# 路由策略配置
+router:
+  # 复杂度阈值（1-10），超过阈值路由至 Big 模型
+  # 评分 ≤ 阈值 → Small 模型
+  # 评分 > 阈值 → Big 模型
+  complexity_threshold: 5
+
+  # 是否在响应中返回路由决策理由
+  # 设置为 true 时，响应会包含 _routing 字段
+  return_routing_reason: false
+
+  # 是否开启 Bypass 模式（跳过复杂度分析，直接路由）
+  # Phase 1: 建议开启，Phase 2: 关闭启用智能路由
+  bypass_fast_model: true
+
+  # Bypass 时的默认模型（small 或 big）
+  default_model: "big"
+
+  # 降级回退配置（Phase 2 启用）
+  fallback:
+    enabled: false
+    retry_on_empty: false
+    retry_on_error: false
+
+# 模型配置
+models:
+  # Fast 模型：用于复杂度分析和任务预判
+  # Phase 2 启用，Phase 1 可忽略
+  fast:
+    name: "qwen2.5-7b"
+    api_base: "http://localhost:8000/v1"
+    api_key: "${FAST_API_KEY}"
+    timeout_ms: 5000
+    parameters:
+      temperature: 0.1
+      max_tokens: 256
+
+  # Small 模型：处理简单任务
+  # 建议使用轻量级模型（如 32B）
+  small:
+    name: "qwen2.5-32b"
+    api_base: "http://localhost:8001/v1"
+    api_key: "${SMALL_API_KEY}"
+    timeout_ms: 30000
+    parameters:
+      temperature: 0.7
+      max_tokens: 4096
+
+  # Big 模型：处理复杂任务
+  # 建议使用能力更强的模型（如 DeepSeek-V3）
+  big:
+    name: "deepseek-v3"
+    api_base: "http://localhost:8002/v1"
+    api_key: "${BIG_API_KEY}"
+    timeout_ms: 120000
+    parameters:
+      temperature: 0.7
+      max_tokens: 8192
+
+# 日志配置
+logging:
+  # 日志级别: debug, info, warn, error
+  level: "info"
+
+  # 日志文件存放目录
+  # 默认值为 "logs"，会在运行目录下创建 logs 文件夹
+  log_dir: "logs"
+
+  # 内容日志配置（记录请求/响应内容）
+  content_log:
+    # 是否启用内容日志
+    enabled: true
+
+    # 内容日志文件名
+    filename: "content.log"
+
+# 可观测性 Dashboard 配置
+observability:
+  # 是否启用 Dashboard 和指标收集
+  enabled: true
+
+  # Dashboard 监听地址
+  dashboard_addr: ":8081"
+
+  # SQLite 数据库路径
+  db_path: "data/metrics.db"
+
+  # 数据保留时长（默认7天）
+  retention: "168h"
+
+  # 快照更新间隔
+  snapshot_interval: "5s"
